@@ -437,6 +437,7 @@ void run_from_pc(ppu_context* ctx, uint32_t code)
         fprintf(stderr, "[ppu-jit] memfd code memory unavailable; using interpreter\n");
         use_jit = false;
     }
+    const bool prof_on = ppu_prof_on();
 
     for (;;) {
         if (use_jit) {
@@ -484,7 +485,7 @@ void run_from_pc(ppu_context* ctx, uint32_t code)
                 __atomic_store_n(&s_jit_fast[fslot], ep, __ATOMIC_RELEASE);
             }
             if (!failed && block.fn) {
-                if (ppu_prof_on()) { ppu_prof_inc(&s_prof_blocks); ppu_prof_hot(pc); }
+                if (prof_on) { ppu_prof_inc(&s_prof_blocks); ppu_prof_hot(pc); }
                 const uint32_t status = block.fn(&st);
                 const uint32_t next = (uint32_t)st.cia;
                 if (status == PPU_JIT_CONTINUE) {
@@ -509,7 +510,7 @@ void run_from_pc(ppu_context* ctx, uint32_t code)
                 }
             }
             /* One interpreter instruction for an unsupported JIT op or failed block. */
-            if (ppu_prof_on()) {
+            if (prof_on) {
                 ppu_prof_inc(&s_prof_fallback);
                 PpuInsn pin;
                 if (ppu_decode(vm_read32(pc), pc, &pin) && pin.op <= PPU_OP_VMX)
