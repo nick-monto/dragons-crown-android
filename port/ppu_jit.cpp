@@ -16,6 +16,7 @@
 extern "C" {
 extern uint8_t* vm_base;
 extern unsigned char g_ppu_vm_page[65536];
+extern const unsigned char* g_spu_coh_bits;
 uint64_t dcps3_jit_mem_read(uint32_t ea, uint32_t width, uint32_t sign_ext);
 void     dcps3_jit_mem_write(uint32_t ea, uint32_t width, uint64_t value);
 void dcps3_ppu_reservation_open(PpuState*, uint32_t, uint64_t)
@@ -58,30 +59,64 @@ static bool vmx_mem_read(void*, uint32_t ea, void* out, size_t n)
     return true;
 }
 
+namespace { bool fast_store_ok(); }
+
+static bool fast_store_line_ok(uint32_t ea)
+{
+    if (!fast_store_ok()) return false;
+    const unsigned char pg = g_ppu_vm_page[ea >> 16];
+    if (pg & 8u) return true;
+    if ((pg & 6u) != 6u) return false;
+    const unsigned char* bits = g_spu_coh_bits;
+    if (!bits) return true;
+    const uint32_t line = ea >> 7;
+    return ((bits[line >> 3] >> (line & 7)) & 1u) == 0;
+}
+
 static bool vmx_mem_write(void*, uint32_t ea, const void* in, size_t n)
 {
     const uint8_t* d = (const uint8_t*)in;
     size_t i = 0;
     while (n - i >= 8) {
-        const uint64_t v = ((uint64_t)d[i] << 56) | ((uint64_t)d[i + 1] << 48) |
-                           ((uint64_t)d[i + 2] << 40) | ((uint64_t)d[i + 3] << 32) |
-                           ((uint64_t)d[i + 4] << 24) | ((uint64_t)d[i + 5] << 16) |
-                           ((uint64_t)d[i + 6] << 8) | d[i + 7];
-        dcps3_jit_mem_write(ea + (uint32_t)i, 8, v);
+        const uint32_t a = ea + (uint32_t)i;
+        if (fast_store_line_ok(a)) {
+            memcpy(vm_base + a, d + i, 8);
+        } else {
+            const uint64_t v = ((uint64_t)d[i] << 56) | ((uint64_t)d[i + 1] << 48) |
+                               ((uint64_t)d[i + 2] << 40) | ((uint64_t)d[i + 3] << 32) |
+                               ((uint64_t)d[i + 4] << 24) | ((uint64_t)d[i + 5] << 16) |
+                               ((uint64_t)d[i + 6] << 8) | d[i + 7];
+            dcps3_jit_mem_write(a, 8, v);
+        }
         i += 8;
     }
     while (n - i >= 4) {
-        const uint32_t v = ((uint32_t)d[i] << 24) | ((uint32_t)d[i + 1] << 16) |
-                           ((uint32_t)d[i + 2] << 8) | d[i + 3];
-        dcps3_jit_mem_write(ea + (uint32_t)i, 4, v);
+        const uint32_t a = ea + (uint32_t)i;
+        if (fast_store_line_ok(a)) {
+            memcpy(vm_base + a, d + i, 4);
+        } else {
+            const uint32_t v = ((uint32_t)d[i] << 24) | ((uint32_t)d[i + 1] << 16) |
+                               ((uint32_t)d[i + 2] << 8) | d[i + 3];
+            dcps3_jit_mem_write(a, 4, v);
+        }
         i += 4;
     }
     while (n - i >= 2) {
-        const uint16_t v = (uint16_t)(((uint16_t)d[i] << 8) | d[i + 1]);
-        dcps3_jit_mem_write(ea + (uint32_t)i, 2, v);
+        const uint32_t a = ea + (uint32_t)i;
+        if (fast_store_line_ok(a)) {
+            memcpy(vm_base + a, d + i, 2);
+        } else {
+            const uint16_t v = (uint16_t)(((uint16_t)d[i] << 8) | d[i + 1]);
+            dcps3_jit_mem_write(a, 2, v);
+        }
         i += 2;
     }
-    while (i < n) { dcps3_jit_mem_write(ea + (uint32_t)i, 1, d[i]); i++; }
+    while (i < n) {
+        const uint32_t a = ea + (uint32_t)i;
+        if (fast_store_line_ok(a)) memcpy(vm_base + a, d + i, 1);
+        else dcps3_jit_mem_write(a, 1, d[i]);
+        i++;
+    }
     return true;
 }
 
@@ -991,14 +1026,64 @@ size_t emit_page_check(A64Builder& b, int bit)
 {
     b.lsr_imm(false, 13, 9, 16);
     b.ldrb_reg(14, 22, 13);
-    b.movz(13, (uint32_t)bit, 0, false);
-    b.and_reg(false, 14, 14, 13);
-    return b.cbz_placeholder(false, 14);
+    return b.tbz_placeholder(14, (unsigned)__builtin_ctz((unsigned)bit));
+}
+
+/* A COH page only loses ST because some line in its 64 KiB bucket has an SPU
+ * reservation; most stores into the page are not on that line and can still
+ * write directly. The guard falls back to the runtime store helper for a
+ * reserved line, a page without WR, and when the bitmap is not published. */
+struct StoreGuard {
+    size_t st_missing;
+    size_t skip_slow;
+    size_t slow[3];
+    int n;
+    size_t direct;
+};
+
+static void emit_store_guard_head(A64Builder& b, StoreGuard& g)
+{
+    g.n = 0;
+    b.lsr_imm(false, 13, 9, 16);
+    b.ldrb_reg(14, 22, 13);
+    g.st_missing = b.tbz_placeholder(14, 3);
+    g.direct = b.pos();
+}
+
+static size_t emit_store_guard_tail(A64Builder& b, StoreGuard& g)
+{
+    g.skip_slow = b.b_placeholder();
+    const size_t coh_pos = b.pos();
+    b.patch_tbz(g.st_missing, coh_pos);
+    g.slow[g.n++] = b.tbz_placeholder(14, 1);       /* WR missing */
+    g.slow[g.n++] = b.tbz_placeholder(14, 2);       /* COH missing */
+    b.mov_imm64(15, (uint64_t)(uintptr_t)&g_spu_coh_bits);
+    b.ldr_uoff(true, 15, 15, 0);
+    const size_t null_bitmap = b.cbz_placeholder(true, 15, false);
+    b.lsr_imm(false, 13, 9, 10);                    /* line >> 3 */
+    b.ldrb_reg(14, 15, 13);
+    b.lsr_imm(false, 13, 9, 7);                     /* line */
+    b.mov_imm32(15, 7);
+    b.and_reg(false, 13, 13, 15);
+    b.lsrv(false, 14, 14, 13);
+    g.slow[g.n++] = b.tbz_placeholder(14, 0, true);  /* reserved line */
+    const size_t back_direct = b.b_placeholder();
+    b.patch_cbz(null_bitmap, g.direct);
+    b.patch_b(back_direct, g.direct);
+    return b.pos();
+}
+
+static void emit_store_guard_end(A64Builder& b, StoreGuard& g, size_t slow_pos)
+{
+    const size_t end = b.pos();
+    b.patch_b(g.skip_slow, end);
+    for (int i = 0; i < g.n; i++) b.patch_tbz(g.slow[i], slow_pos);
 }
 
 /* Store the width-sized numeric value in x2 to guest EA in x9, using the
- * direct VM path only when the page permits inline stores (the runtime clears
- * ST for SPU-reserved pages, watches, null page, and raw SPU registers). */
+ * direct VM path when the page permits inline stores (the runtime clears ST
+ * for SPU-reserved pages, watches, null page, and raw SPU registers), or when
+ * a COH page's 128-byte line is not in the reservation bitmap. */
 void emit_store_value(A64Builder& b, uint32_t width)
 {
     if (!fast_store_ok()) {
@@ -1007,7 +1092,8 @@ void emit_store_value(A64Builder& b, uint32_t width)
         emit_call(b, (void*)&dcps3_jit_mem_write);
         return;
     }
-    const size_t skip_page = emit_page_check(b, 8);
+    StoreGuard g;
+    emit_store_guard_head(b, g);
     b.add_reg(true, 11, 21, 9);
     if (width == 1) b.mov_wreg(10, 2);
     else if (width == 2) { b.mov_wreg(10, 2); b.rev16_w(10, 10); }
@@ -1017,13 +1103,11 @@ void emit_store_value(A64Builder& b, uint32_t width)
     else if (width == 2) b.strh_uoff(10, 11, 0);
     else if (width == 4) b.str_uoff(false, 10, 11, 0);
     else b.str_uoff(true, 10, 11, 0);
-    const size_t skip_slow = b.b_placeholder();
-    const size_t slow_pos = b.pos();
-    b.patch_cbz(skip_page, slow_pos);
+    const size_t slow_pos = emit_store_guard_tail(b, g);
     b.mov_wreg(0, 9);
     b.mov_imm32(1, width);
     emit_call(b, (void*)&dcps3_jit_mem_write);
-    b.patch_b(skip_slow, b.pos());
+    emit_store_guard_end(b, g, slow_pos);
 }
 
 bool emit_compare(A64Builder& b, const PpuInsn& in)
@@ -1317,21 +1401,20 @@ bool emit_vmx(A64Builder& b, const PpuInsn& in)
                 b.str_q(0, 12, 0);
                 const size_t skip_direct = b.b_placeholder();
                 const size_t slow_pos = b.pos();
-                b.patch_cbz(skip_page, slow_pos);
+                b.patch_tbz(skip_page, slow_pos);
                 emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
                 b.patch_b(skip_direct, b.pos());
                 return true;
             }
-            const size_t skip_page = emit_page_check(b, 8);
+            StoreGuard g;
+            emit_store_guard_head(b, g);
             b.add_imm(true, 12, 19, (uint16_t)vr_off(in.rd));
             b.ldr_q(0, 12, 0);
             b.add_reg(true, 11, 21, 9);
             b.str_q(0, 11, 0);
-            const size_t skip_direct = b.b_placeholder();
-            const size_t slow_pos = b.pos();
-            b.patch_cbz(skip_page, slow_pos);
+            const size_t slow_pos = emit_store_guard_tail(b, g);
             emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
-            b.patch_b(skip_direct, b.pos());
+            emit_store_guard_end(b, g, slow_pos);
             return true;
         }
     }
@@ -1829,7 +1912,7 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
                 if (fp_update && in.ra) b.str_uoff(true, 20, 19, gpr_off(in.ra));
                 const size_t skip_direct = b.b_placeholder();
                 const size_t slow_pos = b.pos();
-                b.patch_cbz(skip_page, slow_pos);
+                b.patch_tbz(skip_page, slow_pos);
                 emit_slow_call(b, in, (void*)&dcps3_jit_fp_slow);
                 b.patch_b(skip_direct, b.pos());
                 return true;
@@ -1872,7 +1955,7 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
             store_gpr(b, 10, in.rd);
             const size_t skip_direct = b.b_placeholder();
             const size_t slow_pos = b.pos();
-            b.patch_cbz(skip_page, slow_pos);
+            b.patch_tbz(skip_page, slow_pos);
             b.mov_wreg(0, 9);
             b.mov_imm32(1, width);
             b.mov_imm32(2, sign ? 1u : 0u);

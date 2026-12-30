@@ -98,6 +98,8 @@ struct A64Builder {
 
     size_t cbz_placeholder(bool is64, int rt, bool nz = false);
     void patch_cbz(size_t at, size_t target);
+    size_t tbz_placeholder(int rt, unsigned bit, bool nz = false);
+    void patch_tbz(size_t at, size_t target);
     size_t b_placeholder();
     void patch_b(size_t at, size_t target);
 
@@ -125,6 +127,7 @@ struct A64Builder {
     void neon_mvn(int vd, int vn);
     void neon_ushl(int vd, int vn, int vm, int esize);
     void neon_sshl(int vd, int vn, int vm, int esize);
+    void neon_clz(int vd, int vn);
     void neon_tbl1(int vd, int vn, int vm);
     void neon_tbl2(int vd, int vn, int vt);
     void neon_rev32(int vd, int vn);

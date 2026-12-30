@@ -26,6 +26,8 @@ struct JitEntry {
 
 extern "C" {
 const PpuJitChainEntry* g_ppu_jit_chain[PPU_JIT_FAST_SLOTS];
+extern unsigned char g_ppu_vm_page[65536];
+extern const unsigned char* g_spu_coh_bits;
 }
 
 extern "C" {
@@ -111,8 +113,83 @@ extern "C" void dcps3_ppu_prof_slow(uint16_t op, int is_fp)
     if (op > PPU_OP_VMX) op = PPU_OP_VMX;
     ppu_prof_inc(&s_prof_slow_ops[op]);
 }
+
+/* PPU_MEMW_STATS=1: classify JIT slow stores that reach dcps3_jit_mem_write.
+ * The page byte is the same g_ppu_vm_page table the JIT tests before taking
+ * its inline store path, so this separates missing page permissions from
+ * stores that intentionally bypassed the inline path (VMX/etc). */
+static int s_memw_on = -1;
+static uint64_t s_memw_w[5];
+static uint64_t s_memw_r[5];
+static uint64_t s_memw_line[2];
+static uint32_t s_memw_page[65536];
+static int memw_stats_on(void)
+{
+    if (s_memw_on < 0) {
+        const char* e = getenv("PPU_MEMW_STATS");
+        s_memw_on = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return s_memw_on != 0;
+}
+static inline void memw_record(uint32_t ea, uint32_t width)
+{
+    if (!memw_stats_on()) return;
+    const int wi = width == 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : width == 8 ? 3 : 4;
+    __atomic_fetch_add(&s_memw_w[wi], 1, __ATOMIC_RELAXED);
+    const uint32_t page = (ea >> 16) & 0xFFFFu;
+    const unsigned char pg = g_ppu_vm_page[page];
+    const int ri = (pg & 8u) ? 0 : (pg & 4u) ? 1 : (pg & 2u) ? 2 : !pg ? 3 : 4;
+    __atomic_fetch_add(&s_memw_r[ri], 1, __ATOMIC_RELAXED);
+    const unsigned char* bits = g_spu_coh_bits;
+    const int lr = (bits && ((bits[(ea >> 10)] >> ((ea >> 7) & 7)) & 1u)) ? 1 : 0;
+    __atomic_fetch_add(&s_memw_line[lr], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_memw_page[page], 1, __ATOMIC_RELAXED);
+}
+static void memw_report(double window_s)
+{
+    if (!memw_stats_on()) return;
+    uint64_t w[5] = {}, r[5] = {}, total = 0;
+    for (int i = 0; i < 5; i++) {
+        w[i] = __atomic_exchange_n(&s_memw_w[i], 0, __ATOMIC_RELAXED);
+        r[i] = __atomic_exchange_n(&s_memw_r[i], 0, __ATOMIC_RELAXED);
+        total += w[i];
+    }
+    const uint64_t lres = __atomic_exchange_n(&s_memw_line[1], 0, __ATOMIC_RELAXED);
+    const uint64_t lfree = __atomic_exchange_n(&s_memw_line[0], 0, __ATOMIC_RELAXED);
+    struct Top { uint32_t n; uint32_t page; };
+    Top top[8] = {};
+    for (uint32_t p = 0; p < 65536; p++) {
+        const uint32_t n = __atomic_exchange_n(&s_memw_page[p], 0, __ATOMIC_RELAXED);
+        if (!n) continue;
+        for (int k = 0; k < 8; k++) {
+            if (n > top[k].n) {
+                for (int j = 7; j > k; j--) top[j] = top[j - 1];
+                top[k] = { n, p };
+                break;
+            }
+        }
+    }
+    if (!total) return;
+    fprintf(stderr,
+            "[ppu-memw] %.1fs total=%llu w1=%llu w2=%llu w4=%llu w8=%llu w?=%llu "
+            "st=%llu coh=%llu wr=%llu zero=%llu other=%llu lres=%llu lfree=%llu",
+            window_s, (unsigned long long)total,
+            (unsigned long long)w[0], (unsigned long long)w[1],
+            (unsigned long long)w[2], (unsigned long long)w[3],
+            (unsigned long long)w[4], (unsigned long long)r[0],
+            (unsigned long long)r[1], (unsigned long long)r[2],
+            (unsigned long long)r[3], (unsigned long long)r[4],
+            (unsigned long long)lres, (unsigned long long)lfree);
+    for (int k = 0; k < 8 && top[k].n; k++)
+        fprintf(stderr, " top:0x%08X=%u",
+                (unsigned)(top[k].page << 16), top[k].n);
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
 extern "C" void dcps3_ppu_prof_report(double window_s)
 {
+    memw_report(window_s);
     if (!ppu_prof_on()) return;
     const uint64_t blocks = __atomic_exchange_n(&s_prof_blocks, 0, __ATOMIC_RELAXED);
     const uint64_t mr = __atomic_exchange_n(&s_prof_mem_r, 0, __ATOMIC_RELAXED);
@@ -253,6 +330,7 @@ extern "C" uint64_t dcps3_jit_mem_read(uint32_t ea, uint32_t width, uint32_t sig
 extern "C" void dcps3_jit_mem_write(uint32_t ea, uint32_t width, uint64_t value)
 {
     ppu_prof_inc(&s_prof_mem_w);
+    memw_record(ea, width);
     switch (width) {
     case 1: vm_write8(ea, (uint8_t)value); break;
     case 2: vm_write16(ea, (uint16_t)value); break;

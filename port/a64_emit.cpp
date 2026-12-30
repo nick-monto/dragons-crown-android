@@ -437,6 +437,23 @@ void A64Builder::patch_cbz(size_t at, size_t target)
     words[at] |= (imm19 << 5);
 }
 
+size_t A64Builder::tbz_placeholder(int rt, unsigned bit, bool nz)
+{
+    const uint32_t base = nz ? 0x37000000u : 0x36000000u;
+    const uint32_t b5 = (bit & 32u) ? 0x80000000u : 0u;
+    const size_t at = words.size();
+    emit(base | b5 | ((bit & 31u) << 19) | rd_field(rt));
+    return at;
+}
+
+void A64Builder::patch_tbz(size_t at, size_t target)
+{
+    assert(at < words.size() && target <= words.size());
+    const int64_t delta = (int64_t)target - (int64_t)at;
+    assert(delta >= -(1 << 13) && delta < (1 << 13));
+    words[at] |= (uint32_t)(delta & 0x3FFF) << 5;
+}
+
 size_t A64Builder::b_placeholder()
 {
     const size_t at = words.size();
@@ -533,6 +550,9 @@ void A64Builder::neon_ushl(int vd, int vn, int vm, int esize)
 
 void A64Builder::neon_sshl(int vd, int vn, int vm, int esize)
 { assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 0, esize, 8)); }
+
+void A64Builder::neon_clz(int vd, int vn)
+{ emit(0x6EA04800u | ((uint32_t)vn << 5) | (uint32_t)vd); }
 
 void A64Builder::neon_tbl1(int vd, int vn, int vm)
 {
