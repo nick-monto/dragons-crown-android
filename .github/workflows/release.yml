@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild and publish (for example v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build signed release APK
+    runs-on: [self-hosted, linux, x64, dcps3-release]
+    environment: release
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release prerequisites
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          command -v gh >/dev/null 2>&1 || { echo "gh CLI is required on the runner" >&2; exit 1; }
+          command -v base64 >/dev/null 2>&1 || { echo "base64 is required on the runner" >&2; exit 1; }
+          command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required on the runner" >&2; exit 1; }
+          command -v unzip >/dev/null 2>&1 || { echo "unzip is required on the runner" >&2; exit 1; }
+
+      - name: Verify version and tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android/app/AndroidManifest.xml | head -n 1)
+          test -n "$version"
+          tag="${INPUT_TAG:-$RELEASE_TAG}"
+          test "$tag" = "v$version" || {
+            echo "release tag '$tag' does not match manifest versionName '$version'" >&2
+            exit 1
+          }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.DCP3_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_B64" || { echo "DCP3_KEYSTORE_B64 secret is empty" >&2; exit 1; }
+          umask 077
+          ks=$(mktemp "$RUNNER_TEMP/dcps3-release.XXXXXXXX")
+          chmod 600 "$ks"
+          if ! printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"; then
+            rm -f "$ks"
+            echo "could not decode DCP3_KEYSTORE_B64" >&2
+            exit 1
+          fi
+          if [ ! -s "$ks" ]; then
+            rm -f "$ks"
+            echo "decoded keystore is empty" >&2
+            exit 1
+          fi
+          printf 'DCP3_KEYSTORE=%s\n' "$ks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        env:
+          DCP3_KEY_ALIAS: ${{ vars.DCP3_KEY_ALIAS || 'dragoncrown' }}
+          DCP3_KS_PASS: ${{ secrets.DCP3_KS_PASS }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test -n "$DCP3_KS_PASS" || { echo "DCP3_KS_PASS secret is empty" >&2; exit 1; }
+          ./tools/release.sh
+
+      - name: Verify release APK has no game data
+        run: |
+          set -euo pipefail
+          apk=dist/dragons-crown-ps3-release.apk
+          entries=$(unzip -Z1 "$apk")
+          if printf '%s\n' "$entries" | grep -Eiq '(^|/)(EBOOT\.(ELF|BIN)|DRACRO\.CPK|assets/deck(/|$))|\.iso$'; then
+            echo "release APK contains game data:" >&2
+            printf '%s\n' "$entries" | grep -Ei '(^|/)(EBOOT\.(ELF|BIN)|DRACRO\.CPK|assets/deck(/|$))|\.iso$' >&2
+            exit 1
+          fi
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          apk=dist/dragons-crown-ps3-release.apk
+          sha="$apk.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$apk" "$sha" --clobber
+          else
+            gh release create "$TAG" "$apk" "$sha" \
+              --verify-tag \
+              --title "Dragon's Crown PS3 Android $TAG" \
+              --generate-notes
+          fi
+
+      - name: Remove temporary signing keystore
+        if: always()
+        run: |
+          if [ -n "${DCP3_KEYSTORE:-}" ]; then rm -f "$DCP3_KEYSTORE"; fi

@@ -1,0 +1,4435 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e009548..55c2e03 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -223,7 +223,7 @@ function(ps3recomp_vk_fsr3 vk_include)
+         "${_x}/sdk/src/shared/ffx_message.cpp"
+         "${_x}/sdk/src/shared/ffx_object_management.cpp"
+         "${_x}/sdk/src/shared/ffx_breadcrumbs_list.cpp")
+-    if(WIN32)
++    if(WIN32 OR ANDROID)
+         list(APPEND _sdk
+             "${_x}/sdk/src/components/frameinterpolation/ffx_frameinterpolation.cpp"
+             "${_x}/sdk/src/components/opticalflow/ffx_opticalflow.cpp")
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index e405b1a..da31775 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -33,6 +33,11 @@ extern int      sys_event_queue_push_by_id(uint32_t queue_id,
+ extern uint32_t sys_event_find_queue_by_key(uint64_t key);
+ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
+ 
++/* Guest float arguments live in the PPU FPRs, not the integer register file
++ * the generic HLE dispatcher passes. ppu_hle.cpp records the active context
++ * for handlers that take floating-point arguments (cellAudioAdd*Data). */
++extern int      ps3_hle_guest_fpr(unsigned idx, float* out);
++
+ /* ---------------------------------------------------------------------------
+  * Backend selection
+  * -----------------------------------------------------------------------*/
+@@ -149,11 +154,66 @@ typedef struct {
+     /* For address reporting to guest */
+     u64                  port_addr;      /* guest-visible buffer address */
+     u64                  read_idx_addr;  /* guest-visible read index address */
++    /* [audio-status] counters since the last report */
++    unsigned long long   diag_blocks, diag_nonzero;
++    unsigned long long   diag_cfg_calls, diag_add_calls;
++    int                  had_sound;    /* last consumed block held PCM */
++    int                  hold_ticks;   /* periods spent waiting for a late block */
+ } AudioPortSlot;
+ 
+ static int            s_audio_initialized = 0;
+ static AudioPortSlot  s_ports[CELL_AUDIO_PORT_MAX];
+ 
++static int audio_status_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("AUDIO_STATUS");
++        on = e && e[0] && strcmp(e, "0") != 0;
++    }
++    return on;
++}
++
++/* Publish the guest-visible read index. On real firmware this is the LAST
++ * block consumed, starting at nBlock-1 before block 0; games write the next
++ * block, (readIndex + 1) % nBlock (PSL1GHT's audio sample and Dragon's Crown's
++ * ring writer both do this). Publishing the next block instead makes a title
++ * whose writer gates on the published value think the ring is always full. */
++static void audio_publish_read_index(AudioPortSlot* port)
++{
++    const u32 nblock = (u32)port->param.nBlock;
++    if (!port->read_idx_addr || !nblock) return;
++    vm_write64((u32)port->read_idx_addr,
++               (u32)((port->read_index + nblock - 1u) % nblock));
++}
++
++/* Does the ring block hold any guest PCM? Used to distinguish a block the
++ * guest has written from one that is still empty (or cleared by us). */
++static int audio_block_nonzero(const AudioPortSlot* port, u32 block_idx)
++{
++    const u32 nch = (u32)port->param.nChannel;
++    const u32 nblock = (u32)port->param.nBlock;
++    if (!port->buffer || !nch || !nblock) return 0;
++    const u32* w = (const u32*)(port->buffer +
++        (size_t)(block_idx % nblock) * CELL_AUDIO_BLOCK_SAMPLES * nch);
++    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * nch; i++)
++        if (w[i]) return 1;
++    return 0;
++}
++
++/* Project DIVA-style late guest blocks. A title that mixes in bursts
++ * occasionally finishes the next block a little after the 5.33 ms period.
++ * Playing the empty slot as silence and clearing it makes the title's
++ * last-consumed-based writer fall one block behind the published read index:
++ * its own gate (writeIndex - readIndex < depth) then refuses to write until
++ * the ring wraps, producing several periods of silence -- heard as repeated
++ * stuttering. Give an in-progress port a short window to finish; if it still
++ * has not arrived, audio_mix_one_block holds the read pointer instead of
++ * consuming it, so the writer can catch up without losing its phase. */
++static int g_audio_late_ms = -1;
++static unsigned long long g_audio_late_saved, g_audio_late_missed, g_audio_holds;
++#define AUDIO_HOLD_LIMIT 8   /* at most ~42 ms of held periods after the wait */
++
+ /* Event queue notification */
+ typedef struct {
+     int  in_use;
+@@ -602,6 +662,80 @@ static inline float ld_be_f32(const float* p)
+     return f;
+ }
+ 
++static inline void st_be_f32(float* p, float f)
++{
++    u32 v;
++    memcpy(&v, &f, 4);
++    v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
++    memcpy(p, &v, 4);
++}
++
++static void audio_wait_late_blocks(void)
++{
++    if (g_audio_late_ms < 0) {
++        const char* e = getenv("PS3_AUDIO_LATE_MS");
++        g_audio_late_ms = e ? atoi(e) : 4;
++        if (g_audio_late_ms < 0) g_audio_late_ms = 0;
++    }
++    if (g_audio_late_ms <= 0) return;
++
++    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++        AudioPortSlot port;
++        mutex_lock(&s_audio_mutex);
++        port = s_ports[p];
++        mutex_unlock(&s_audio_mutex);
++        if (!port.in_use || !port.running || !port.buffer ||
++            !port.had_sound || port.hold_ticks)
++            continue;
++        const u32 nblock = (u32)port.param.nBlock;
++        if (!nblock) continue;
++        const u32 block = (u32)(port.read_index % nblock);
++        if (audio_block_nonzero(&port, block)) continue;
++
++        int filled = 0;
++#ifdef _WIN32
++        LARGE_INTEGER qf, t0, now;
++        QueryPerformanceFrequency(&qf);
++        QueryPerformanceCounter(&t0);
++        for (;;) {
++            Sleep(0);
++            mutex_lock(&s_audio_mutex);
++            if (!s_ports[p].in_use || !s_ports[p].running) {
++                mutex_unlock(&s_audio_mutex);
++                break;
++            }
++            port = s_ports[p];
++            mutex_unlock(&s_audio_mutex);
++            if (audio_block_nonzero(&port, block)) { filled = 1; break; }
++            QueryPerformanceCounter(&now);
++            if ((now.QuadPart - t0.QuadPart) * 1000 >=
++                (long long)g_audio_late_ms * qf.QuadPart)
++                break;
++        }
++#else
++        struct timespec t0, now;
++        clock_gettime(CLOCK_MONOTONIC, &t0);
++        for (;;) {
++            usleep(500);
++            mutex_lock(&s_audio_mutex);
++            if (!s_ports[p].in_use || !s_ports[p].running) {
++                mutex_unlock(&s_audio_mutex);
++                break;
++            }
++            port = s_ports[p];
++            mutex_unlock(&s_audio_mutex);
++            if (audio_block_nonzero(&port, block)) { filled = 1; break; }
++            clock_gettime(CLOCK_MONOTONIC, &now);
++            const long elapsed_us = (now.tv_sec - t0.tv_sec) * 1000000L +
++                                    (now.tv_nsec - t0.tv_nsec) / 1000L;
++            if (elapsed_us >= (long)g_audio_late_ms * 1000L) break;
++        }
++#endif
++        if (filled) g_audio_late_saved++;
++        else g_audio_late_missed++;
++    }
++}
++
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
+ static void audio_mix_one_block(void)
+ {
+@@ -676,6 +810,30 @@ static void audio_mix_one_block(void)
+         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
+         float* src = port->buffer + block_offset;
+ 
++        const int block_nz = audio_block_nonzero(port, block_idx);
++        if (!block_nz && port->had_sound && port->hold_ticks < AUDIO_HOLD_LIMIT) {
++            /* Keep the guest's phase: do not clear or advance a block that
++             * the title has not written yet. The writer's gate sees the same
++             * published read index and can still fill this slot. */
++            port->hold_ticks++;
++            g_audio_holds++;
++            continue;
++        }
++        if (block_nz) {
++            port->had_sound = 1;
++            port->hold_ticks = 0;
++        } else {
++            port->had_sound = 0;
++            port->hold_ticks = 0;
++        }
++
++        if (audio_status_enabled()) {
++            port->diag_blocks++;
++            const u32* raw = (const u32*)src;
++            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * nch; i++)
++                if (raw[i]) { port->diag_nonzero++; break; }
++        }
++
+         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
+          * vs which block the read cursor is on -- distinguishes "writer never
+          * writes" from "writer and reader cycle out of phase". */
+@@ -794,8 +952,7 @@ static void audio_mix_one_block(void)
+          * ring slot to the guest. SurMixer multiplies this value by the block
+          * size directly; an unbounded counter walks beyond the audio buffer. */
+         port->read_index++;
+-        if (port->read_idx_addr)
+-            vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
++        audio_publish_read_index(port);
+     }
+ 
+     mutex_unlock(&s_audio_mutex);
+@@ -920,6 +1077,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+             continue;
+         }
+         /* Mix and submit one block */
++        audio_wait_late_blocks();
+         audio_mix_one_block();
+         if (g_audio_hold) memset(s_mix_buffer, 0, sizeof s_mix_buffer);
+         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
+@@ -1059,11 +1217,59 @@ static void* audio_mix_thread_func(void* arg)
+             audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+             continue;
+         }
++        audio_wait_late_blocks();
+         audio_mix_one_block();
+         if (g_audio_hold) memset(s_mix_buffer, 0, sizeof s_mix_buffer);
+         audio_dump_mix();
+         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+         audio_notify_event_queues();
++            if (audio_status_enabled()) {
++            static struct timespec st0;
++            static unsigned long long mixed, nonzero;
++            static float peak;
++            static int started;
++            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
++            if (!started) { st0 = now; started = 1; }
++            const float pk = audio_mix_peak();
++            if (pk > peak) peak = pk;
++            mixed++;
++            if (pk > 0.0f) nonzero++;
++            const double el = (now.tv_sec - st0.tv_sec) + (now.tv_nsec - st0.tv_nsec) * 1e-9;
++            if (el >= 5.0) {
++                fprintf(stderr, "[audio-status] %.1fs mixed=%llu nonzero=%llu peak=%.4f queued=%u device=%s late=%llu/%llu hold=%llu",
++                        el, mixed, nonzero, peak, audio_backend_queued_samples(),
++                        audio_backend_room() >= 0 ? "open" : "closed",
++                        g_audio_late_saved, g_audio_late_missed, g_audio_holds);
++                for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++                    AudioPortSlot* port = &s_ports[p];
++                    if (!port->in_use) continue;
++                    const u32 nblock = (u32)port->param.nBlock;
++                    const u32 nch = (u32)port->param.nChannel;
++                    char ring[40];
++                    u32 b = 0;
++                    for (; b < nblock && b < 32; b++) {
++                        const u32* w = (const u32*)(port->buffer +
++                            (size_t)b * CELL_AUDIO_BLOCK_SAMPLES * nch);
++                        int nz = 0;
++                        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * nch; i++)
++                            if (w[i]) { nz = 1; break; }
++                        ring[b] = nz ? '#' : '.';
++                    }
++                    ring[b] = 0;
++                    fprintf(stderr,
++                            " | port%d run=%d pub=%llu cfg=%llu add=%llu mixed=%llu nz=%llu ring=[%s]",
++                            p, port->running,
++                            (unsigned long long)((port->read_index + nblock - 1u) % nblock),
++                            port->diag_cfg_calls, port->diag_add_calls,
++                            port->diag_blocks, port->diag_nonzero, ring);
++                    port->diag_blocks = port->diag_nonzero = 0;
++                    port->diag_cfg_calls = port->diag_add_calls = 0;
++                }
++                fprintf(stderr, "\n");
++                g_audio_late_saved = g_audio_late_missed = g_audio_holds = 0;
++                st0 = now; mixed = nonzero = 0; peak = 0.0f;
++            }
++        }
+         /* AUDIO_PEAK=1: the loudest sample of every second of mixed output (187.5 blocks of 256). */
+         { static int pk_on = -1; if (pk_on < 0) pk_on = getenv("AUDIO_PEAK") ? 1 : 0;
+           if (pk_on) {
+@@ -1275,10 +1481,9 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
+ 
+     port->buffer = (float*)(vm_base + guest_buf);     /* host view of guest buffer */
+     memset(port->buffer, 0, port->buf_size);
+-    vm_write64(guest_ridx, 0);                        /* read index counter (u64, see below) */
+-
+     port->port_addr     = guest_buf;
+     port->read_idx_addr = guest_ridx;
++    audio_publish_read_index(port);                   /* last consumed: nBlock - 1 */
+ 
+     vm_write32(portNum_ea, (u32)found);   /* guest out-param */
+ 
+@@ -1335,6 +1540,89 @@ s32 cellAudioPortStart(u32 portNum)
+     return CELL_OK;
+ }
+ 
++/* cellAudioAdd*Data add PCM into the port's next ring block (the one after
++ * the published read index). The source and the ring are big-endian float32. */
++static s32 audio_add_data_common(u32 portNum, const float* src, u32 samples,
++                                 float volume, int mode)
++{
++    if (!s_audio_initialized)
++        return CELL_AUDIO_ERROR_NOT_INIT;
++
++    const u32 src_ea = (u32)(uintptr_t)src;
++    if (portNum >= CELL_AUDIO_PORT_MAX || !src_ea || (src_ea & 15u) ||
++        samples != CELL_AUDIO_BLOCK_SAMPLES)
++        return CELL_AUDIO_ERROR_PARAM;
++    if (!isfinite(volume)) volume = 0.0f;
++    if (volume > 16.0f) volume = 16.0f;
++    if (volume < -16.0f) volume = -16.0f;
++
++    mutex_lock(&s_audio_mutex);
++    AudioPortSlot* port = &s_ports[portNum];
++    if (!port->in_use || !port->buffer) {
++        mutex_unlock(&s_audio_mutex);
++        return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
++    }
++    const u32 nch    = (u32)port->param.nChannel;
++    const u32 nblock = (u32)port->param.nBlock;
++    if (!nch || !nblock) {
++        mutex_unlock(&s_audio_mutex);
++        return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
++    }
++
++    const u32 block = (u32)(port->read_index % nblock);   /* next block to consume */
++    float* dst = port->buffer + (size_t)block * CELL_AUDIO_BLOCK_SAMPLES * nch;
++    const float* in = (const float*)(vm_base + src_ea);
++
++    if (mode == 0) {                    /* AddData: all port channels interleaved */
++        for (u32 i = 0; i < samples * nch; i++)
++            st_be_f32(&dst[i], ld_be_f32(&dst[i]) + ld_be_f32(&in[i]) * volume);
++    } else if (mode == 1) {             /* Add2chData: stereo into L/R */
++        if (nch == 2) {
++            for (u32 i = 0; i < samples * 2; i++)
++                st_be_f32(&dst[i], ld_be_f32(&dst[i]) + ld_be_f32(&in[i]) * volume);
++        } else {
++            for (u32 i = 0; i < samples; i++) {
++                st_be_f32(&dst[i * 8 + 0], ld_be_f32(&dst[i * 8 + 0]) + ld_be_f32(&in[i * 2 + 0]) * volume);
++                st_be_f32(&dst[i * 8 + 1], ld_be_f32(&dst[i * 8 + 1]) + ld_be_f32(&in[i * 2 + 1]) * volume);
++            }
++        }
++    } else {                            /* Add6chData: FL,C,FR,SL,SR,LFE */
++        if (nch == 8) {
++            static const u8 map[6] = { 0, 2, 1, 5, 3, 4 };
++            for (u32 i = 0; i < samples; i++)
++                for (u32 c = 0; c < 6; c++)
++                    st_be_f32(&dst[i * 8 + map[c]],
++                              ld_be_f32(&dst[i * 8 + map[c]]) +
++                              ld_be_f32(&in[i * 6 + c]) * volume);
++        }
++    }
++
++    port->diag_add_calls++;
++    mutex_unlock(&s_audio_mutex);
++    return CELL_OK;
++}
++
++s32 cellAudioAddData(u32 portNum, const float* src, u32 samples, float volume)
++{
++    float guest_volume;
++    if (ps3_hle_guest_fpr(1, &guest_volume)) volume = guest_volume;
++    return audio_add_data_common(portNum, src, samples, volume, 0);
++}
++
++s32 cellAudioAdd2chData(u32 portNum, const float* src, u32 samples, float volume)
++{
++    float guest_volume;
++    if (ps3_hle_guest_fpr(1, &guest_volume)) volume = guest_volume;
++    return audio_add_data_common(portNum, src, samples, volume, 1);
++}
++
++s32 cellAudioAdd6chData(u32 portNum, const float* src, float volume)
++{
++    float guest_volume;
++    if (ps3_hle_guest_fpr(1, &guest_volume)) volume = guest_volume;
++    return audio_add_data_common(portNum, src, CELL_AUDIO_BLOCK_SAMPLES, volume, 2);
++}
++
+ s32 cellAudioPortStop(u32 portNum)
+ {
+     printf("[cellAudio] PortStop(port=%u)\n", portNum);
+@@ -1540,6 +1828,7 @@ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config)
+     vm_write64(cfg + 16, port->param.nBlock);                               /* nBlock */
+     vm_write32(cfg + 24, port->buf_size);                                   /* portSize */
+     vm_write32(cfg + 28, (u32)port->port_addr);                             /* portAddr */
++    port->diag_cfg_calls++;
+ 
+     { static int _n = 0; if (PS3_LOG_FIRST(_n, 24))
+         fprintf(stderr, "[cellAudio] GetPortConfig(port=%u) status=%s bufEA=0x%08X ridxEA=0x%08X\n",
+diff --git a/libs/audio/cellAudio.h b/libs/audio/cellAudio.h
+index 9813c67..b290043 100644
+--- a/libs/audio/cellAudio.h
++++ b/libs/audio/cellAudio.h
+@@ -99,6 +99,15 @@ s32 cellAudioRemoveNotifyEventQueue(u64 key);
+ /* NID: 0x74A66AF0 */
+ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config);
+ 
++/* NID: 0xDAB029AA */
++s32 cellAudioAddData(u32 portNum, const float* src, u32 samples, float volume);
++
++/* NID: 0x9E4B1DB8 */
++s32 cellAudioAdd2chData(u32 portNum, const float* src, u32 samples, float volume);
++
++/* NID: 0x832DF17E */
++s32 cellAudioAdd6chData(u32 portNum, const float* src, float volume);
++
+ /* NID: 0xB8EF8006 */
+ s32 cellAudioPortGetStatus(u32 portNum, u32* status);
+ 
+diff --git a/libs/audio/tests/test_audio_ring.c b/libs/audio/tests/test_audio_ring.c
+index 5e83730..3329f28 100644
+--- a/libs/audio/tests/test_audio_ring.c
++++ b/libs/audio/tests/test_audio_ring.c
+@@ -6,6 +6,8 @@
+ #include "../cellAudio.c"
+ #include <assert.h>
+ 
++int ps3_hle_guest_fpr(unsigned idx, float* out) { (void)idx; (void)out; return 0; }
++
+ uint8_t* vm_base;
+ uint32_t ppu_vm_size;
+ int g_resv_store_active;
+@@ -33,10 +35,12 @@ int main(void)
+         port->read_idx_addr = 16;
+         port->buffer = calloc(blocks * CELL_AUDIO_BLOCK_SAMPLES * 8, sizeof(float));
+         assert(port->buffer);
++        audio_publish_read_index(port);
++        assert(vm_read64(16) == blocks - 1);
+         for (unsigned i = 1; i <= blocks * 3; ++i) {
+             audio_mix_one_block();
+             assert(port->read_index == i);
+-            assert(vm_read64(16) == i % blocks);
++            assert(vm_read64(16) == (i - 1) % blocks);
+         }
+         free(port->buffer);
+     }
+@@ -57,10 +61,22 @@ int main(void)
+     assert(cellAudioPortClose(0) == CELL_OK);
+     assert(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
+     assert(s_ports[0].port_addr == first);
++    assert(vm_read64((u32)s_ports[0].read_idx_addr) == 31);
+     assert(!s_ports[0].running);
+     audio_mix_one_block();
+-    assert(vm_read64((u32)s_ports[0].read_idx_addr) == 0);
++    assert(vm_read64((u32)s_ports[0].read_idx_addr) == 31);
+     assert(cellAudioPortStart(0) == CELL_OK);
++    /* cellAudioAddData writes into the block after the published index. */
++    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 8; i++)
++        vm_write32(0x60000000 + i * 4, 0x3F800000u);   /* 1.0f per channel */
++    assert(cellAudioAddData(0, (const float*)0x60000000, CELL_AUDIO_BLOCK_SAMPLES, 1.0f) == CELL_OK);
++    {
++        const u32 block = (u32)(s_ports[0].read_index % 8);
++        const u32* w = (const u32*)(s_ports[0].buffer +
++                                    (size_t)block * CELL_AUDIO_BLOCK_SAMPLES * 8);
++        assert(ld_be_f32((const float*)&w[0]) == 1.0f);
++        assert(s_ports[0].diag_add_calls == 1);
++    }
+     assert(cellAudioPortStart(0) == CELL_AUDIO_ERROR_PORT_ALREADY_RUN);
+     s_ports[0].read_index = 35;
+     s_audio_start_us = 1000000;
+@@ -70,6 +86,36 @@ int main(void)
+     assert(vm_read64(0x308) == 1000000 + 35 * 256000000ULL / 48000);
+     assert(cellAudioGetPortTimestamp(0, 36, (void*)0x308) == CELL_AUDIO_ERROR_TAG_NOT_FOUND);
+     assert(cellAudioGetPortBlockTag(0, 32, (void*)0x300) == CELL_AUDIO_ERROR_PARAM);
++
++    /* A late block must not advance the published read index: the title's
++     * ring writer gates on last-consumed and would wait a full ring rotation
++     * (repeated stuttering). Hold the cursor until the block is filled. */
++    memset(s_ports, 0, sizeof(s_ports));
++    {
++        AudioPortSlot* late = &s_ports[0];
++        late->in_use = late->running = 1;
++        late->param.nChannel = 8;
++        late->param.nBlock = 8;
++        late->param.level = 1.0f;
++        late->read_idx_addr = 16;
++        late->buffer = calloc(8 * CELL_AUDIO_BLOCK_SAMPLES * 8, sizeof(float));
++        assert(late->buffer);
++        audio_publish_read_index(late);
++        st_be_f32(late->buffer, 1.0f);
++        audio_mix_one_block();
++        assert(late->read_index == 1);
++        assert(late->had_sound && late->hold_ticks == 0);
++        audio_mix_one_block();                 // block 1 still empty
++        assert(late->read_index == 1);
++        assert(vm_read64(16) == 0);
++        assert(late->hold_ticks == 1);
++        st_be_f32(late->buffer + CELL_AUDIO_BLOCK_SAMPLES * 8, 1.0f);
++        audio_mix_one_block();                 // now consume block 1
++        assert(late->read_index == 2);
++        assert(vm_read64(16) == 1);
++        assert(late->hold_ticks == 0);
++        free(late->buffer);
++    }
+     munmap(vm_base, 0x100000000ULL);
+     puts("audio ring: 3 sizes, 3 wraps each passed");
+     return 0;
+diff --git a/libs/font/cellFont.c b/libs/font/cellFont.c
+index 4e239b5..4939afa 100644
+--- a/libs/font/cellFont.c
++++ b/libs/font/cellFont.c
+@@ -614,3 +614,43 @@ s32 cellFontSetupRenderScalePixel(CellFont* font, float w, float h)
+ {
+     return cellFontSetScalePixel(font, w, h);
+ }
++
++s32 cellFontGetVerticalLayout(CellFont* font, CellFontHorizontalLayout* layout)
++{
++    (void)font;
++    if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
++    if (!layout) return CELL_FONT_ERROR_INVALID_PARAMETER;
++    const u32 ea = (u32)(uintptr_t)layout;
++    vm_write_f32(ea + 0, 0.0f);
++    vm_write_f32(ea + 4, 32.0f);
++    vm_write_f32(ea + 8, 0.0f);
++    return CELL_OK;
++}
++
++s32 cellFontEndLibrary(CellFontLibrary lib)
++{
++    (void)lib;
++    return CELL_OK;
++}
++
++s32 cellFontSetFontsetOpenMode(const CellFontLibrary* lib, u32 openMode)
++{
++    (void)lib; (void)openMode;
++    return CELL_OK;
++}
++
++void cellFontRenderSurfaceInit(CellFontRenderSurface* surface, void* buffer,
++                               s32 bufWidthByte, s32 pixelSizeByte, s32 w, s32 h)
++{
++    const u32 ea = (u32)(uintptr_t)surface;
++    if (!ea) return;
++    vm_write32(ea + 0, (u32)(uintptr_t)buffer);
++    vm_write32(ea + 4, (u32)bufWidthByte);
++    vm_write32(ea + 8, (u32)pixelSizeByte);
++    vm_write32(ea + 12, (u32)w);
++    vm_write32(ea + 16, (u32)h);
++    vm_write32(ea + 20, 0);
++    vm_write32(ea + 24, 0);
++    vm_write32(ea + 28, (u32)w);
++    vm_write32(ea + 32, (u32)h);
++}
+diff --git a/libs/font/cellFont.h b/libs/font/cellFont.h
+index 6a107a2..8627764 100644
+--- a/libs/font/cellFont.h
++++ b/libs/font/cellFont.h
+@@ -144,6 +144,11 @@ s32 cellFontSetEffectWeight(CellFont* font, float weight);
+ s32 cellFontSetEffectSlant(CellFont* font, float slant);
+ 
+ s32 cellFontGetHorizontalLayout(CellFont* font, CellFontHorizontalLayout* layout);
++s32 cellFontGetVerticalLayout(CellFont* font, CellFontHorizontalLayout* layout);
++s32 cellFontEndLibrary(CellFontLibrary lib);
++s32 cellFontSetFontsetOpenMode(const CellFontLibrary* lib, u32 openMode);
++void cellFontRenderSurfaceInit(CellFontRenderSurface* surface, void* buffer,
++                               s32 bufWidthByte, s32 pixelSizeByte, s32 w, s32 h);
+ 
+ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
+                                   CellFontRenderSurface* surface,
+diff --git a/libs/font/cellFontFT.c b/libs/font/cellFontFT.c
+index 89a0525..dc70539 100644
+--- a/libs/font/cellFontFT.c
++++ b/libs/font/cellFontFT.c
+@@ -276,3 +276,13 @@ s32 cellFontFTGetKerning(const CellFontFT* font, u32 leftChar, u32 rightChar,
+     if (kernY) vm_write_f32(FT_EA(kernY), 0.0f);
+     return CELL_OK;
+ }
++
++/* Newer SDK entry point (NID 0x7A0A83C4): revisionFlags + FreeType config and
++ * a guest out pointer for the library handle. Forward to the FT init. */
++s32 cellFontInitLibraryFreeTypeWithRevision(u64 revisionFlags,
++                                            const CellFontFTConfig* config,
++                                            CellFontFTLibrary* lib)
++{
++    (void)revisionFlags;
++    return cellFontFTInit(config, lib);
++}
+diff --git a/libs/spurs/cellFiber.c b/libs/spurs/cellFiber.c
+index 2167d5d..ec06d81 100644
+--- a/libs/spurs/cellFiber.c
++++ b/libs/spurs/cellFiber.c
+@@ -73,6 +73,17 @@ enum { F_READY, F_RUNNING, F_WAIT_SIGNAL, F_WAIT_JOIN, F_DONE };
+ 
+ typedef struct Sched Sched;
+ typedef struct Fiber Fiber;
++typedef struct Runner Runner;
++
++struct Runner {
++#ifdef _WIN32
++    void*   back;
++#elif PS3RECOMP_FIBER_HOST_AARCH64
++    ps3_host_runner back;
++#else
++    ucontext_t back;
++#endif
++};
+ 
+ struct Fiber {
+     Fiber*  next;                /* every fiber of every scheduler */
+@@ -88,6 +99,8 @@ struct Fiber {
+     int     signal_pending;      /* a SendSignal arrived before the WaitSignal */
+     u32     join_ea;             /* F_WAIT_JOIN: the fiber waited for */
+     s32     status;
++    Runner* runner;              /* the runner context that last resumed this fiber */
++    uintptr_t owner_tid;         /* worker thread whose host stack holds this fiber (0 = unclaimed) */
+ #ifdef _WIN32
+     void*   host_fiber;
+ #elif PS3RECOMP_FIBER_HOST_AARCH64
+@@ -101,15 +114,11 @@ struct Fiber {
+ 
+ struct Sched {
+     Sched*  next;
+-    u32     ea;                  /* the guest CellFiberPpuScheduler */
+-    int     running;             /* a thread is inside RunFibers */
+-#ifdef _WIN32
+-    void*   back;                /* RunFibers' fiber while it runs one */
+-#elif PS3RECOMP_FIBER_HOST_AARCH64
+-    ps3_host_runner back;        /* RunFibers' saved context while it runs one */
+-#else
+-    ucontext_t back;             /* RunFibers' context while it runs one */
+-#endif
++    u32     ea;                  /* the guest CellFiberPpuScheduler (or worker control) */
++    int     running;             /* a thread is inside cellFiberPpuRunFibers */
++    int     worker_mode;         /* initialized as a CellFiberPpuUtilWorkerControl */
++    int     shutdown;            /* worker control: RunFibers loops exit */
++    int     workers_running;     /* worker threads inside worker_run */
+ };
+ 
+ static Sched* s_scheds;
+@@ -150,12 +159,21 @@ static Fiber* find_fiber(u32 ea)
+     return NULL;
+ }
+ 
+-/* The READY fiber of the scheduler with the lowest priority number; creation (or last yield) order among equals. */
+-static Fiber* pick_runnable(const Sched* s)
++#ifdef _WIN32
++static uintptr_t host_thread_id(void) { return (uintptr_t)GetCurrentThreadId(); }
++#else
++static uintptr_t host_thread_id(void) { return (uintptr_t)pthread_self(); }
++#endif
++
++/* The READY fiber of the scheduler with the lowest priority number; creation (or last yield) order among equals.
++ * host_stack fibers stay on the worker thread that first ran them (their host context is pinned there); an
++ * unclaimed fiber may be picked by any worker. owner == 0 selects without the thread filter (single-thread runner). */
++static Fiber* pick_runnable(const Sched* s, uintptr_t owner)
+ {
+     Fiber* best = NULL;
+     for (Fiber* f = s_fibers; f; f = f->next) {
+         if (f->sched != s || f->state != F_READY) continue;
++        if (owner && f->owner_tid && f->owner_tid != owner) continue;
+         if (!best || f->priority < best->priority ||
+             (f->priority == best->priority && f->seq < best->seq))
+             best = f;
+@@ -199,17 +217,18 @@ static void host_destroy(Fiber* f)
+     f->host_fiber = NULL;
+ }
+ 
+-/* RunFibers -> fiber. The calling thread becomes a fiber itself on first use. */
+-static void host_resume(Sched* s, Fiber* f)
++/* Runner -> fiber. The calling thread becomes a fiber itself on first use. */
++static void host_resume(Runner* r, Fiber* f)
+ {
+     if (!IsThreadAFiber()) ConvertThreadToFiber(NULL);
+-    s->back = GetCurrentFiber();
++    r->back = GetCurrentFiber();
++    f->runner = r;
+     SwitchToFiber(f->host_fiber);
+ }
+ 
+ static void host_yield(Fiber* f)
+ {
+-    SwitchToFiber(f->sched->back);
++    SwitchToFiber(f->runner->back);
+ }
+ #elif PS3RECOMP_FIBER_HOST_AARCH64
+ static void fiber_entry(void* p)
+@@ -228,9 +247,10 @@ static void host_destroy(Fiber* f)
+     ps3_host_fiber_destroy(&f->host);
+ }
+ 
+-static void host_resume(Sched* s, Fiber* f)
++static void host_resume(Runner* r, Fiber* f)
+ {
+-    ps3_host_fiber_resume(&s->back, &f->host);
++    f->runner = r;
++    ps3_host_fiber_resume(&r->back, &f->host);
+ }
+ 
+ static void host_yield(Fiber* f)
+@@ -263,14 +283,15 @@ static void host_destroy(Fiber* f)
+     f->host_stack = NULL;
+ }
+ 
+-static void host_resume(Sched* s, Fiber* f)
++static void host_resume(Runner* r, Fiber* f)
+ {
+-    swapcontext(&s->back, &f->uc);
++    f->runner = r;
++    swapcontext(&r->back, &f->uc);
+ }
+ 
+ static void host_yield(Fiber* f)
+ {
+-    swapcontext(&f->uc, &f->sched->back);
++    swapcontext(&f->uc, &f->runner->back);
+ }
+ #endif
+ 
+@@ -287,11 +308,11 @@ static void fiber_finish_locked(Fiber* f, s32 status)
+ static void fiber_leave(Fiber* f)
+ {
+ #ifdef _WIN32
+-    SwitchToFiber(f->sched->back);
++    SwitchToFiber(f->runner->back);
+ #elif PS3RECOMP_FIBER_HOST_AARCH64
+     ps3_host_fiber_exit(&f->host);
+ #else
+-    setcontext(&f->sched->back);
++    setcontext(&f->runner->back);
+ #endif
+     abort();                     /* an ended fiber is never resumed */
+ }
+@@ -463,11 +484,11 @@ s32 cellFiberPpuRunFibers(CellFiberPpuScheduler* scheduler)
+     LOCK();
+     Sched* s = find_sched(ea);
+     if (!s) { UNLOCK(); return (s32)CELL_FIBER_ERROR_INVAL; }
+-    if (s->running || t_cur) { UNLOCK(); return (s32)CELL_FIBER_ERROR_STAT; }
++    if (s->worker_mode || s->running || t_cur) { UNLOCK(); return (s32)CELL_FIBER_ERROR_STAT; }
+     s->running = 1;
+ 
+     for (;;) {
+-        Fiber* f = pick_runnable(s);
++        Fiber* f = pick_runnable(s, 0);
+         if (!f) {
+             if (all_done(s)) break;
+             WAIT();              /* its fibers wait for a signal, or a join, that another thread delivers */
+@@ -477,9 +498,10 @@ s32 cellFiberPpuRunFibers(CellFiberPpuScheduler* scheduler)
+         UNLOCK();
+ 
+         ppu_context* saved_active = g_active_ctx;
++        Runner runner;
+         t_cur        = f;
+         g_active_ctx = &f->ctx;
+-        host_resume(s, f);       /* back here when f blocks, yields or ends */
++        host_resume(&runner, f); /* back here when f blocks, yields or ends */
+         g_active_ctx = saved_active;
+         t_cur        = NULL;
+ 
+@@ -509,6 +531,160 @@ s32 cellFiberPpuWaitSignal(void)
+     return CELL_OK;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Util worker control
++ * -----------------------------------------------------------------------*/
++
++static s32 worker_init(u32 ea, int with_attr)
++{
++    (void)with_attr;
++    if (!ea) return (s32)CELL_FIBER_ERROR_NULL_POINTER;
++    if (ea & (CELL_FIBER_PPU_ALIGN - 1)) return (s32)CELL_FIBER_ERROR_ALIGN;
++    /* The control's first 512 bytes ARE its CellFiberPpuScheduler. */
++    vm_memset(ea, 0, 0x300);
++    s32 rc = cellFiberPpuInitializeScheduler((CellFiberPpuScheduler*)(uintptr_t)ea, NULL);
++    if (rc != CELL_OK) return rc;
++    LOCK();
++    Sched* s = find_sched(ea);
++    if (s) {
++        s->worker_mode = 1;
++        s->shutdown = 0;
++        s->workers_running = 0;
++    }
++    UNLOCK();
++    return CELL_OK;
++}
++
++s32 _cellFiberPpuUtilWorkerControlAttributeInitialize(CellFiberPpuUtilWorkerControlAttribute* attr,
++                                                      u32 sdkVersion)
++{
++    (void)sdkVersion;
++    u32 ea = (u32)(uintptr_t)attr;
++    if (!ea) return (s32)CELL_FIBER_ERROR_NULL_POINTER;
++    if (ea & 7u) return (s32)CELL_FIBER_ERROR_ALIGN;
++    vm_memset(ea, 0, 384);
++    return CELL_OK;
++}
++
++s32 cellFiberPpuUtilWorkerControlInitialize(CellFiberPpuUtilWorkerControl* control)
++{
++    return worker_init((u32)(uintptr_t)control, 0);
++}
++
++s32 cellFiberPpuUtilWorkerControlInitializeWithAttribute(
++    CellFiberPpuUtilWorkerControl* control,
++    const CellFiberPpuUtilWorkerControlAttribute* attr)
++{
++    (void)attr;
++    return worker_init((u32)(uintptr_t)control, 1);
++}
++
++s32 cellFiberPpuUtilWorkerControlFinalize(CellFiberPpuUtilWorkerControl* control)
++{
++    u32 ea = (u32)(uintptr_t)control;
++    if (!ea) return (s32)CELL_FIBER_ERROR_NULL_POINTER;
++    LOCK();
++    Sched* s = find_sched(ea);
++    if (s) { s->shutdown = 1; WAKE(); }
++    UNLOCK();
++    return cellFiberPpuFinalizeScheduler((CellFiberPpuScheduler*)(uintptr_t)ea);
++}
++
++/* Each worker PPU thread calls this once and stays here until Shutdown or
++ * Finalize. Multiple workers may run fibers of the same scheduler at once;
++ * the global lock guards state and each worker has its own runner context. */
++s32 cellFiberPpuUtilWorkerControlRunFibers(CellFiberPpuUtilWorkerControl* control)
++{
++    u32 ea = (u32)(uintptr_t)control;
++    if (!ea) return (s32)CELL_FIBER_ERROR_NULL_POINTER;
++    if (ea & (CELL_FIBER_PPU_ALIGN - 1)) return (s32)CELL_FIBER_ERROR_ALIGN;
++
++    LOCK();
++    Sched* s = find_sched(ea);
++    if (!s || !s->worker_mode) { UNLOCK(); return (s32)CELL_FIBER_ERROR_INVAL; }
++    s->workers_running++;
++    UNLOCK();
++
++    const uintptr_t me = host_thread_id();
++    for (;;) {
++        LOCK();
++        s = find_sched(ea);
++        if (!s) { UNLOCK(); return (s32)CELL_FIBER_ERROR_INVAL; }
++        if (s->shutdown) {
++            s->workers_running--;
++            UNLOCK();
++            return CELL_OK;
++        }
++        Fiber* f = pick_runnable(s, me);
++        if (!f) {
++            WAIT();          /* returns holding s_lock */
++            UNLOCK();
++            continue;
++        }
++        f->state = F_RUNNING;
++        if (!f->owner_tid) f->owner_tid = me;
++        UNLOCK();
++
++        ppu_context* saved_active = g_active_ctx;
++        Runner runner;
++        t_cur        = f;
++        g_active_ctx = &f->ctx;
++        host_resume(&runner, f);
++        g_active_ctx = saved_active;
++        t_cur        = NULL;
++
++        LOCK();
++        if (f->state == F_DONE)
++            host_destroy(f);
++        UNLOCK();
++    }
++}
++
++s32 cellFiberPpuUtilWorkerControlShutdown(CellFiberPpuUtilWorkerControl* control)
++{
++    u32 ea = (u32)(uintptr_t)control;
++    if (!ea) return (s32)CELL_FIBER_ERROR_NULL_POINTER;
++    LOCK();
++    Sched* s = find_sched(ea);
++    if (!s) { UNLOCK(); return (s32)CELL_FIBER_ERROR_INVAL; }
++    s->shutdown = 1;
++    UNLOCK();
++    WAKE();
++    return CELL_OK;
++}
++
++s32 cellFiberPpuUtilWorkerControlWakeup(CellFiberPpuUtilWorkerControl* control)
++{
++    u32 ea = (u32)(uintptr_t)control;
++    if (!ea) return (s32)CELL_FIBER_ERROR_NULL_POINTER;
++    LOCK();
++    Sched* s = find_sched(ea);
++    if (s && s->worker_mode) WAKE();
++    UNLOCK();
++    return CELL_OK;
++}
++
++s32 cellFiberPpuUtilWorkerControlJoinFiber(CellFiberPpuUtilWorkerControl* control,
++                                           CellFiberPpu* fiber, s32* exitCode)
++{
++    (void)control;
++    return cellFiberPpuJoinFiber(fiber, exitCode);
++}
++
++s32 cellFiberPpuUtilWorkerControlSendSignal(CellFiberPpu* fiber, u32* numWorker)
++{
++    return cellFiberPpuSendSignal(fiber, numWorker);
++}
++
++s32 cellFiberPpuUtilWorkerControlCreateFiber(CellFiberPpuUtilWorkerControl* control,
++                                             CellFiberPpu* fiber, u32 entry, u64 arg,
++                                             u32 priority, void* eaStack, u32 sizeStack,
++                                             const CellFiberPpuAttribute* attr)
++{
++    return cellFiberPpuCreateFiber((CellFiberPpuScheduler*)control, fiber, entry, arg,
++                                   priority, eaStack, sizeStack, attr);
++}
++
+ s32 cellFiberPpuSendSignal(CellFiberPpu* fiber, u32* numWorker)
+ {
+     const u32 ea = (u32)(uintptr_t)fiber;
+@@ -585,3 +761,66 @@ s32 cellFiberPpuJoinFiber(CellFiberPpu* fiber, s32* status)
+     UNLOCK();
+     return rc;
+ }
++
++/* Periodic diagnostic for a render loop that is still presenting frames but
++ * never advances the game: list every scheduler and fiber, its state and guest
++ * PC, plus the guest stack of the fibers that are running (e.g. blocked inside
++ * an HLE wait) or parked on a signal/join. */
++extern void ppu_dump_guest_stack(ppu_context*, const char*);
++
++static const char* fiber_state_name(int st)
++{
++    switch (st) {
++    case F_READY:       return "READY";
++    case F_RUNNING:     return "RUNNING";
++    case F_WAIT_SIGNAL: return "WAIT_SIG";
++    case F_WAIT_JOIN:   return "WAIT_JOIN";
++    case F_DONE:        return "DONE";
++    default:            return "?";
++    }
++}
++
++void ps3_fiber_dump(void)
++{
++    LOCK();
++    int ns = 0, nf = 0, live = 0;
++    for (Sched* s = s_scheds; s; s = s->next) ns++;
++    for (Fiber* f = s_fibers; f; f = f->next) {
++        nf++;
++        if (f->state != F_DONE) live++;
++    }
++    fprintf(stderr, "[fiber] %d schedulers, %d fibers (%d live)\n", ns, nf, live);
++    for (Sched* s = s_scheds; s; s = s->next) {
++        fprintf(stderr, "[fiber] sched=0x%08X worker=%d running=%d workers=%d shutdown=%d\n",
++                s->ea, s->worker_mode, s->running, s->workers_running, s->shutdown);
++        for (Fiber* f = s_fibers; f; f = f->next) {
++            if (f->sched != s) continue;
++            fprintf(stderr,
++                    "[fiber]   f=0x%08X ctx=%p st=%s prio=%u opd=0x%08X pc=0x%08X "
++                    "lr=0x%08X sp=0x%08X r3=0x%08X c/=0x%08X c/=0x%08X sig=%d "
++                    "join=0x%08X owner=%llx\n",
++                    f->ea, (void*)&f->ctx, fiber_state_name(f->state), f->priority,
++                    f->opd, (uint32_t)f->ctx.cia, (uint32_t)f->ctx.lr,
++                    (uint32_t)f->ctx.gpr[1], (uint32_t)f->ctx.gpr[3],
++                    (uint32_t)f->ctx.gpr[13], (uint32_t)f->ctx.gpr[31],
++                    f->signal_pending, f->join_ea,
++                    (unsigned long long)f->owner_tid);
++        }
++        /* Prefer the fibers that cannot run themselves: a RUNNING fiber may be
++         * blocked in a host HLE wait, and a parked fiber is waiting for a
++         * signal that never arrived. */
++        int shown = 0;
++        for (int rank = 0; rank < 3 && shown < 6; rank++) {
++            for (Fiber* f = s_fibers; f && shown < 6; f = f->next) {
++                if (f->sched != s || f->state == F_DONE || f->state == F_READY) continue;
++                int r = f->state == F_RUNNING ? 0 : (f->state == F_WAIT_JOIN ? 1 : 2);
++                if (r != rank) continue;
++                char tag[48];
++                snprintf(tag, sizeof tag, "fiber%08X-%s", f->ea, fiber_state_name(f->state));
++                ppu_dump_guest_stack(&f->ctx, tag);
++                shown++;
++            }
++        }
++    }
++    UNLOCK();
++}
+diff --git a/libs/spurs/cellFiber.h b/libs/spurs/cellFiber.h
+index be88d44..cc6f4a2 100644
+--- a/libs/spurs/cellFiber.h
++++ b/libs/spurs/cellFiber.h
+@@ -51,6 +51,8 @@ typedef struct CellFiberPpuSchedulerAttribute CellFiberPpuSchedulerAttribute;
+ typedef struct CellFiberPpuAttribute          CellFiberPpuAttribute;
+ typedef struct CellFiberPpuScheduler          CellFiberPpuScheduler;
+ typedef struct CellFiberPpu                   CellFiberPpu;
++typedef struct CellFiberPpuUtilWorkerControl  CellFiberPpuUtilWorkerControl;
++typedef struct CellFiberPpuUtilWorkerControlAttribute CellFiberPpuUtilWorkerControlAttribute;
+ 
+ /* ---------------------------------------------------------------------------
+  * API
+@@ -84,6 +86,25 @@ CellFiberPpu* cellFiberPpuSelf(void);
+ s32 cellFiberPpuSendSignal(CellFiberPpu* fiber, u32* numWorker);
+ s32 cellFiberPpuJoinFiber(CellFiberPpu* fiber, s32* status);
+ 
++/* Util worker control: a scheduler (the first 512 bytes of the control) run
++ * by a pool of PPU worker threads, each calling RunFibers once and blocking
++ * until Shutdown/Finalize. Used by CRIWARE titles (Dragon's Crown). */
++s32 _cellFiberPpuUtilWorkerControlAttributeInitialize(CellFiberPpuUtilWorkerControlAttribute* attr, u32 sdkVersion);
++s32 cellFiberPpuUtilWorkerControlInitialize(CellFiberPpuUtilWorkerControl* control);
++s32 cellFiberPpuUtilWorkerControlInitializeWithAttribute(CellFiberPpuUtilWorkerControl* control,
++                                                         const CellFiberPpuUtilWorkerControlAttribute* attr);
++s32 cellFiberPpuUtilWorkerControlFinalize(CellFiberPpuUtilWorkerControl* control);
++s32 cellFiberPpuUtilWorkerControlRunFibers(CellFiberPpuUtilWorkerControl* control);
++s32 cellFiberPpuUtilWorkerControlShutdown(CellFiberPpuUtilWorkerControl* control);
++s32 cellFiberPpuUtilWorkerControlWakeup(CellFiberPpuUtilWorkerControl* control);
++s32 cellFiberPpuUtilWorkerControlJoinFiber(CellFiberPpuUtilWorkerControl* control,
++                                           CellFiberPpu* fiber, s32* exitCode);
++s32 cellFiberPpuUtilWorkerControlSendSignal(CellFiberPpu* fiber, u32* numWorker);
++s32 cellFiberPpuUtilWorkerControlCreateFiber(CellFiberPpuUtilWorkerControl* control,
++                                             CellFiberPpu* fiber, u32 entry, u64 arg,
++                                             u32 priority, void* eaStack, u32 sizeStack,
++                                             const CellFiberPpuAttribute* attr);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 5bff561..596d2c7 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2144,33 +2144,37 @@ static WklPm* spurs_resolve_pm(u32 wid)
+     WklPm* r = &s_wkl_pm[wid];
+     if (r->resolved) return r->resolved > 0 ? r : NULL;
+     SpursWorkload* w = &s_workloads[wid];
++    if (!vm_base || !w->pm || !w->sizePm) return NULL;
+     uint64_t fp = spu_workload_fingerprint(vm_base + (uint32_t)(uintptr_t)w->pm,
+                                            w->sizePm);
+     r->fn = spu_workload_find_img(fp, &r->image_id);
+-    r->resolved = r->fn ? 1 : -1;
+-    if (r->fn)
++    if (r->fn) {
++        r->resolved = 1;
+         printf("[cellSpurs] wid=%u PM resolved (fp=0x%016llX image=%d)\n",
+                wid, (unsigned long long)fp, r->image_id);
+-    else {
+-        printf("[cellSpurs] wid=%u PM NOT LIFTED (fp=0x%016llX size=%u) -- workload will not run\n",
++    } else {
++        /* No build-time lifted image: run the policy module in the SPU
++         * interpreter from its LS 0xA00 load base. */
++        r->image_id = -1;
++        r->resolved = 1;
++        printf("[cellSpurs] wid=%u PM fp=0x%016llX size=%u: no lifted image -- running in SPU interpreter\n",
+                wid, (unsigned long long)fp, w->sizePm);
+-        /* SPU_DUMP_MISS=<dir>: write the PM exactly as fingerprinted, like the
+-         * two miss paths in spu_workload.c. This path refused the workload
+-         * before either of those ran, so an unlifted PM was never captured. */
+-        const char* dir = getenv("SPU_DUMP_MISS");
+-        if (dir && *dir) {
+-            char path[512];
+-            snprintf(path, sizeof(path), "%s/spujob_%016llX_%u.bin",
+-                     dir, (unsigned long long)fp, w->sizePm);
+-            FILE* f = fopen(path, "wb");
+-            if (f) {
+-                fwrite(vm_base + (uint32_t)(uintptr_t)w->pm, 1, w->sizePm, f);
+-                fclose(f);
+-                printf("[cellSpurs] wid=%u PM dumped to %s\n", wid, path);
+-            }
+-        }
+     }
+-    return r->fn ? r : NULL;
++    /* SPU_DUMP_MISS=<dir>: write the PM exactly as fingerprinted, like the
++     * two miss paths in spu_workload.c. */
++    { const char* dir = getenv("SPU_DUMP_MISS");
++      if (dir && *dir) {
++          char path[512];
++          snprintf(path, sizeof(path), "%s/spujob_%016llX_%u.bin",
++                   dir, (unsigned long long)fp, w->sizePm);
++          FILE* f = fopen(path, "wb");
++          if (f) {
++              fwrite(vm_base + (uint32_t)(uintptr_t)w->pm, 1, w->sizePm, f);
++              fclose(f);
++              printf("[cellSpurs] wid=%u PM dumped to %s\n", wid, path);
++          }
++      } }
++    return r;
+ }
+ 
+ /* SPURS_IDLE_PROBE=0: real-kernel admission (see above). Only a ready count
+diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
+index ffb6e54..1f04737 100644
+--- a/libs/spurs/cellSpursJq.c
++++ b/libs/spurs/cellSpursJq.c
+@@ -1,273 +1,637 @@
+ /*
+  * ps3recomp - cellSpursJq HLE implementation
+  *
+- * SPURS Job Queue — manages job submission and tracking.
+- * Jobs are accepted and immediately marked as complete (no SPU execution).
+- * This satisfies games that check for job completion but don't depend
+- * on SPU side effects.
++ * CRIWARE's ADX2 audio (Dragon's Crown, PES 2013) and the game's graphics
++ * engine run on the SPURS JobQueue API. Jobs are CellSpursJobHeader
++ * descriptors whose binaries are staged by spu_workload_dispatch_job().
++ *
++ * Port2 is asynchronous on hardware: a push returns once the descriptor has
++ * been queued, and the job runs on one of the SPUs. Port2Sync waits for jobs
++ * pushed with CELL_SPURS_JOBQUEUE_FLAG_SYNC_JOB; PushSync waits for jobs with
++ * matching tags. Running every job synchronously on the pushing PPU thread
++ * serializes five SPUs onto the guest's main thread (and leaves the GPU idle).
++ *
++ * This implementation snapshots the job descriptor at push time and runs it
++ * on a small worker pool. Per-port pending counts provide the wait semantics
++ * of Sync/PushSync/PushFlush/Destroy without holding a lock while a job runs.
++ * SPURS_JQ_WORKERS overrides the worker count (default 4).
+  */
+ 
+ #include "cellSpursJq.h"
+-#include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
++#include "../../runtime/ppu/ppu_memory.h"
++#include "../../runtime/spu/spu_workload.h"
++#include "ps3emu/log_first.h"
++#include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+-
+-/* Internal state */
+-
+-typedef struct {
++#include <stdlib.h>
++#include <time.h>
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++static SRWLOCK s_jq_lock = SRWLOCK_INIT;
++#define JQ_LOCK()   AcquireSRWLockExclusive(&s_jq_lock)
++#define JQ_UNLOCK() ReleaseSRWLockExclusive(&s_jq_lock)
++static SRWLOCK s_pool_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE s_pool_cv = CONDITION_VARIABLE_INIT;
++#define POOL_LOCK()   AcquireSRWLockExclusive(&s_pool_lock)
++#define POOL_UNLOCK() ReleaseSRWLockExclusive(&s_pool_lock)
++#define POOL_WAIT()   SleepConditionVariableSRW(&s_pool_cv, &s_pool_lock, INFINITE, 0)
++#define POOL_SIGNAL() WakeConditionVariable(&s_pool_cv)
++#define POOL_BROADCAST() WakeAllConditionVariable(&s_pool_cv)
++#else
++#include <pthread.h>
++static pthread_mutex_t s_jq_lock = PTHREAD_MUTEX_INITIALIZER;
++#define JQ_LOCK()   pthread_mutex_lock(&s_jq_lock)
++#define JQ_UNLOCK() pthread_mutex_unlock(&s_jq_lock)
++static pthread_mutex_t s_pool_mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  s_pool_cv = PTHREAD_COND_INITIALIZER;
++#define POOL_LOCK()   pthread_mutex_lock(&s_pool_mu)
++#define POOL_UNLOCK() pthread_mutex_unlock(&s_pool_mu)
++#define POOL_WAIT()   pthread_cond_wait(&s_pool_cv, &s_pool_mu)
++#define POOL_SIGNAL() pthread_cond_signal(&s_pool_cv)
++#define POOL_BROADCAST() pthread_cond_broadcast(&s_pool_cv)
++#endif
++
++#define MAX_JQ   32
++#define MAX_PORT 64
++#define JQ_QUEUE_CAP 2048
++#define JQ_DESC_MAX  1024
++
++typedef struct JqState {
+     int in_use;
+-    u32 maxJobs;
+-    u32 jobCount;       /* number of pending (not-yet-completed) jobs */
+-    u32 nextJobId;
+-    u32 submitCount;    /* total jobs submitted over lifetime */
+-    u32 completeCount;  /* total jobs completed over lifetime */
+-    /*
+-     * Per-job completion ring: tracks the last CELL_SPURS_JQ_MAX_JOBS
+-     * job IDs that have completed.  Wait/TryWait check this.
+-     */
+-    u32 completedIds[CELL_SPURS_JQ_MAX_JOBS];
+-    u32 completedHead;  /* next write position in the ring */
++    u32 ea;
++    u32 spurs;
++    u32 max_size_desc;
+ } JqState;
+ 
+-static JqState s_queues[CELL_SPURS_JQ_MAX_QUEUES];
++typedef struct PortState {
++    int in_use;
++    u32 ea;
++    u32 jq;
++    int pending;          /* queued or running jobs on this port */
++    int pending_sync;     /* jobs pushed with FLAG_SYNC_JOB still pending */
++    int pending_tag[16];  /* pending jobs per tag (Port2 tag range) */
++} PortState;
++
++typedef struct JqJob {
++    struct JqJob* next;
++    PortState* port;
++    uint32_t job_ea;
++    uint8_t tag;
++    uint8_t sync_job;
++    const uint8_t* image;
++    uint32_t image_size;
++    uint32_t desc_size;
++    uint32_t desc_buf_size;
++    uint8_t* desc;
++} JqJob;
++
++static JqState   s_queues[MAX_JQ];
++static PortState s_ports[MAX_PORT];
++
++static JqJob* s_q_head;
++static JqJob* s_q_tail;
++static int    s_q_count;
++static int    s_workers_started;
++static int    s_worker_count;
++static int    s_jq_nspus;   /* SPU count of the SPURS instance owning the queue */
++
++/* Rolling utilization summary, one line per 5 s. */
++static uint64_t s_stat_epoch_ns;
++static uint64_t s_stat_jobs;
++static uint64_t s_stat_ns;
++static int      s_stat_active;
++static int      s_stat_max_active;
++static int      s_stat_max_queue;
++
++static uint64_t jq_now_ns(void)
++{
++#if defined(_WIN32)
++    LARGE_INTEGER f, c;
++    if (!f.QuadPart) QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&c);
++    return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++#endif
++}
++
++/* Set by the worker thread; spurs_job.c makes the SPU number thread-local. */
++extern void spurs_job_set_spu_num(uint32_t n);
++#if defined(__ANDROID__)
++extern void dcps3_android_perf_register_thread(const char* role);
++#endif
+ 
+-/* Check whether a job ID has completed in the given queue */
+-static int jq_is_completed(const JqState* q, CellSpursJobId id)
++static u16 be16(u32 ea) { return vm_read16(ea); }
++static u64 be64(u32 ea) { return vm_read64(ea); }
++
++static JqState* jq_find(u32 ea, int create)
+ {
+-    /* Job ID 0 is invalid / never assigned */
+-    if (id == 0) return 0;
++    for (int i = 0; i < MAX_JQ; i++)
++        if (s_queues[i].in_use && s_queues[i].ea == ea) return &s_queues[i];
++    if (!create) return NULL;
++    for (int i = 0; i < MAX_JQ; i++)
++        if (!s_queues[i].in_use) {
++            memset(&s_queues[i], 0, sizeof s_queues[i]);
++            s_queues[i].in_use = 1;
++            s_queues[i].ea = ea;
++            return &s_queues[i];
++        }
++    return NULL;
++}
+ 
+-    for (int i = 0; i < CELL_SPURS_JQ_MAX_JOBS; i++) {
+-        if (q->completedIds[i] == id)
+-            return 1;
+-    }
+-    return 0;
++static PortState* port_find(u32 ea, int create)
++{
++    for (int i = 0; i < MAX_PORT; i++)
++        if (s_ports[i].in_use && s_ports[i].ea == ea) return &s_ports[i];
++    if (!create) return NULL;
++    for (int i = 0; i < MAX_PORT; i++)
++        if (!s_ports[i].in_use) {
++            memset(&s_ports[i], 0, sizeof s_ports[i]);
++            s_ports[i].in_use = 1;
++            s_ports[i].ea = ea;
++            s_ports[i].jq = 0;
++            return &s_ports[i];
++        }
++    return NULL;
+ }
+ 
+-/* Record a job as completed */
+-static void jq_mark_completed(JqState* q, CellSpursJobId id)
++static PortState* port_get(u32 ea)
+ {
+-    q->completedIds[q->completedHead] = id;
+-    q->completedHead = (q->completedHead + 1) % CELL_SPURS_JQ_MAX_JOBS;
+-    q->completeCount++;
+-    if (q->jobCount > 0)
+-        q->jobCount--;
++    JQ_LOCK();
++    PortState* p = ea ? port_find(ea, 0) : NULL;
++    JQ_UNLOCK();
++    return p;
+ }
+ 
+-static int jq_alloc(void)
++/* ---- async worker pool --------------------------------------------------- */
++
++static int jq_worker_count(void)
+ {
+-    for (int i = 0; i < CELL_SPURS_JQ_MAX_QUEUES; i++) {
+-        if (!s_queues[i].in_use) return i;
++    static int n = -1;
++    if (n < 0) {
++        const char* e = getenv("SPURS_JQ_WORKERS");
++        n = e ? atoi(e) : (s_jq_nspus > 0 ? s_jq_nspus : 4);
++        if (n < 1) n = 1;
++        if (n > 8) n = 8;
+     }
+-    return -1;
++    return n;
+ }
+ 
+-/* API */
+-
+-s32 cellSpursJobQueueAttributeInitialize(CellSpursJobQueueAttribute* attr)
++/* A SPURS instance of nSpus SPUs can run at most nSpus jobs at once, and the
++ * kernel's per-SPU fields (cellSpursGetCurrentSpuId) must stay in range. The
++ * guest instance publishes nSpus at +0x76 before creating its job queue. */
++static void jq_note_nspus(u32 spurs)
+ {
+-    attr = GUEST_PTR(attr, CellSpursJobQueueAttribute*);
+-    if (!attr) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
++    if (!spurs || s_workers_started) return;
++    const u32 n = vm_read8(spurs + 0x76u);
++    if (n >= 1u && n <= 8u) s_jq_nspus = (int)n;
++}
+ 
+-    memset(attr, 0, sizeof(*attr));
+-    attr->maxJobs = 64;
+-    attr->maxGrab = 1;
+-    /* Default priority: normal on all SPUs */
+-    for (int i = 0; i < 8; i++)
+-        attr->priorities[i] = CELL_SPURS_JQ_PRIORITY_NORMAL;
++static void jq_worker_run(int idx);
+ 
+-    return CELL_OK;
++#if defined(_WIN32)
++static DWORD WINAPI jq_worker_main(LPVOID p)
++{
++    jq_worker_run((int)(intptr_t)p);
++    return 0;
+ }
+-
+-s32 cellSpursJobQueueAttributeSetMaxGrab(CellSpursJobQueueAttribute* attr, u32 maxGrab)
++#else
++static void* jq_worker_main(void* p)
+ {
+-    attr = GUEST_PTR(attr, CellSpursJobQueueAttribute*);
+-    if (!attr) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-    attr->maxGrab = maxGrab;
+-    return CELL_OK;
++    jq_worker_run((int)(intptr_t)p);
++    return NULL;
+ }
++#endif
+ 
+-s32 cellSpursCreateJobQueue(void* spurs, CellSpursJobQueue* jq,
+-                            const CellSpursJobQueueAttribute* attr,
+-                            void* buffer, u32 bufferSize)
++/* Called with POOL_LOCK held. */
++static void jq_ensure_workers_locked(void)
+ {
+-    attr = GUEST_PTR(attr, const CellSpursJobQueueAttribute*);
+-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
+-    (void)spurs; (void)buffer; (void)bufferSize;
+-    printf("[cellSpursJq] CreateJobQueue()\n");
+-
+-    if (!jq || !attr) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
++    if (s_workers_started) return;
++    s_workers_started = 1;
++    const int want = jq_worker_count();
++    for (int i = 0; i < want; i++) {
++#if defined(_WIN32)
++        HANDLE th = CreateThread(NULL, 0, jq_worker_main, (LPVOID)(intptr_t)i, 0, NULL);
++        if (th) { CloseHandle(th); s_worker_count++; }
++#else
++        pthread_t th;
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        (void)pthread_attr_setstacksize(&attr, (size_t)8u << 20);
++        if (pthread_create(&th, &attr, jq_worker_main, (void*)(intptr_t)i) == 0) {
++            pthread_detach(th);
++            s_worker_count++;
++        }
++        pthread_attr_destroy(&attr);
++#endif
++    }
++}
+ 
+-    int slot = jq_alloc();
+-    if (slot < 0) return (s32)CELL_SPURS_JQ_ERROR_OUT_OF_MEMORY;
++static void jq_worker_run(int idx)
++{
++    spurs_job_set_spu_num((uint32_t)idx);
++#if defined(__ANDROID__)
++    dcps3_android_perf_register_thread("spurs-job");
++#endif
++    for (;;) {
++        POOL_LOCK();
++        while (!s_q_head) POOL_WAIT();
++        JqJob* j = s_q_head;
++        s_q_head = j->next;
++        if (!s_q_head) s_q_tail = NULL;
++        s_q_count--;
++        s_stat_active++;
++        if (s_stat_active > s_stat_max_active) s_stat_max_active = s_stat_active;
++        if (s_q_count > s_stat_max_queue) s_stat_max_queue = s_q_count;
++        POOL_UNLOCK();
++
++        uint64_t t0 = jq_now_ns();
++        extern void spu_task_begin(void);
++        spu_task_begin();
++        spu_workload_dispatch_job_desc(j->image, j->image_size,
++                                       j->desc, j->desc_buf_size,
++                                       j->job_ea, j->desc_size);
++        uint64_t t1 = jq_now_ns();
++
++        int do_report = 0;
++        uint64_t report_jobs = 0;
++        double report_ns = 0, report_avg_us = 0;
++        int report_cur_active = 0, report_max_active = 0, report_max_queue = 0, report_pending = 0;
++        POOL_LOCK();
++        if (j->port) {
++            j->port->pending--;
++            if (j->sync_job && j->port->pending_sync > 0) j->port->pending_sync--;
++            if (j->tag < 16 && j->port->pending_tag[j->tag] > 0) j->port->pending_tag[j->tag]--;
++        }
++        s_stat_active--;
++        s_stat_jobs++;
++        s_stat_ns += t1 - t0;
++        if (!s_stat_epoch_ns) s_stat_epoch_ns = t1;
++        const uint64_t elapsed = t1 - s_stat_epoch_ns;
++        if (elapsed >= 5000000000ull) {
++            do_report = 1;
++            report_ns = (double)elapsed;
++            const uint64_t n = s_stat_jobs;
++            report_jobs = n;
++            report_avg_us = n ? (double)s_stat_ns / 1e3 / (double)n : 0.0;
++            report_cur_active = s_stat_active;
++            report_max_active = s_stat_max_active;
++            report_max_queue = s_stat_max_queue;
++            for (int p = 0; p < MAX_PORT; p++)
++                if (s_ports[p].in_use) report_pending += s_ports[p].pending;
++            s_stat_epoch_ns = t1;
++            s_stat_jobs = 0;
++            s_stat_ns = 0;
++            s_stat_max_active = s_stat_active;
++            s_stat_max_queue = s_q_count;
++        }
++        POOL_BROADCAST();
++        POOL_UNLOCK();
++        if (do_report) {
++            fprintf(stderr,
++                    "[spurs-jq] %.1fs jobs=%llu avg=%.0fus parallel=%d/%d queue_max=%d "
++                    "pending=%d workers=%d\n",
++                    report_ns / 1e9, (unsigned long long)report_jobs, report_avg_us,
++                    report_cur_active, report_max_active, report_max_queue,
++                    report_pending, s_worker_count);
++            fflush(stderr);
++        }
++        free(j->desc);
++        free(j);
++    }
++}
+ 
+-    memset(&s_queues[slot], 0, sizeof(JqState));
+-    s_queues[slot].in_use = 1;
+-    s_queues[slot].maxJobs = attr->maxJobs;
+-    s_queues[slot].jobCount = 0;
+-    s_queues[slot].nextJobId = 1;
+-    s_queues[slot].submitCount = 0;
+-    s_queues[slot].completeCount = 0;
+-    s_queues[slot].completedHead = 0;
++/* Wait until every job currently queued/running on `ps` has finished.
++ * Returns 0 on timeout/non-blocking busy, 1 when idle. */
++static int port_wait_idle(PortState* ps, int blocking)
++{
++    int ok = 1;
++    POOL_LOCK();
++    while (ps->pending > 0) {
++        if (!blocking) { ok = 0; break; }
++        POOL_WAIT();
++    }
++    POOL_UNLOCK();
++    return ok;
++}
+ 
+-    *jq = (u32)slot;
+-    return CELL_OK;
++static int port_wait_sync(PortState* ps, int blocking)
++{
++    int ok = 1;
++    POOL_LOCK();
++    while (ps->pending_sync > 0) {
++        if (!blocking) { ok = 0; break; }
++        POOL_WAIT();
++    }
++    POOL_UNLOCK();
++    return ok;
+ }
+ 
+-s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
++static int port_wait_tags(PortState* ps, u32 tagMask, int blocking)
+ {
+-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
+-    if (!jq) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
++    int ok = 1;
++    POOL_LOCK();
++    for (;;) {
++        int busy = 0;
++        for (int t = 0; t < 16; t++)
++            if ((tagMask & (1u << t)) && ps->pending_tag[t] > 0) { busy = 1; break; }
++        if (!busy) break;
++        if (!blocking) { ok = 0; break; }
++        POOL_WAIT();
++    }
++    POOL_UNLOCK();
++    return ok;
++}
+ 
+-    u32 slot = *jq;
+-    if (slot >= CELL_SPURS_JQ_MAX_QUEUES || !s_queues[slot].in_use)
+-        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
++/* ---- attributes --------------------------------------------------------- */
+ 
+-    printf("[cellSpursJq] DestroyJobQueue(%u)\n", slot);
+-    s_queues[slot].in_use = 0;
++s32 cellSpursJobQueueAttributeInitialize(CellSpursJobQueueAttribute* attr)
++{
++    u32 ea = (u32)(uintptr_t)attr;
++    if (!ea) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    if (ea & 7u) return (s32)CELL_SPURS_JOB_ERROR_ALIGN;
++    vm_memset(ea, 0, 512);
+     return CELL_OK;
+ }
+ 
+-/* Host-pointer core. cellSpursJobQueuePort2PushSync reads the queue id out of
+- * the port into a LOCAL and pushes with its address, so it cannot go through
+- * the entry point -- that translates its argument as a guest EA and would
+- * resolve a host stack address to a nonsense queue slot. Same shape as
+- * cellHttpUtil's escape core. */
+-static s32 jq_push_host(const u32* jq, const void* job,
+-                        u32 jobSize, u32 tag, u32* id_ea)
++s32 cellSpursJobQueueAttributeSetMaxGrab(CellSpursJobQueueAttribute* attr, u32 maxGrab)
+ {
+-    (void)job; (void)jobSize; (void)tag;
++    (void)attr; (void)maxGrab;
++    return CELL_OK;
++}
+ 
+-    if (!jq) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
++s32 cellSpursJobQueueAttributeSetSubmitWithEntryLock(CellSpursJobQueueAttribute* attr, u32 enabled)
++{
++    (void)attr; (void)enabled;
++    return CELL_OK;
++}
+ 
+-    u32 slot = *jq;
+-    if (slot >= CELL_SPURS_JQ_MAX_QUEUES || !s_queues[slot].in_use)
+-        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
++s32 cellSpursJobQueueAttributeSetDoBusyWaiting(CellSpursJobQueueAttribute* attr, u32 enabled)
++{
++    (void)attr; (void)enabled;
++    return CELL_OK;
++}
+ 
+-    JqState* q = &s_queues[slot];
++s32 cellSpursJobQueueAttributeSetIsHaltOnError(CellSpursJobQueueAttribute* attr, u32 enabled)
++{
++    (void)attr; (void)enabled;
++    return CELL_OK;
++}
+ 
+-    if (q->jobCount >= q->maxJobs)
+-        return (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
++s32 cellSpursJobQueueAttributeSetIsJobTypeMemoryCheck(CellSpursJobQueueAttribute* attr, u32 enabled)
++{
++    (void)attr; (void)enabled;
++    return CELL_OK;
++}
+ 
+-    u32 jobId = q->nextJobId++;
+-    q->jobCount++;
+-    q->submitCount++;
++s32 cellSpursJobQueueAttributeSetMaxSizeJobDescriptor(CellSpursJobQueueAttribute* attr, u32 maxSize)
++{
++    (void)attr; (void)maxSize;
++    return CELL_OK;
++}
+ 
+-    if (id_ea) vm_write32((u32)(uintptr_t)id_ea, jobId);
++s32 cellSpursJobQueueAttributeSetGrabParameters(CellSpursJobQueueAttribute* attr,
++                                                 u32 maxNumJobsOnSpu, u32 maxGrab)
++{
++    (void)attr; (void)maxNumJobsOnSpu; (void)maxGrab;
++    return CELL_OK;
++}
+ 
+-    /*
+-     * Job is immediately "complete" since we don't execute SPU code,
+-     * but we now record completion so Wait/TryWait can track it.
+-     */
+-    jq_mark_completed(q, jobId);
++/* ---- lifecycle ---------------------------------------------------------- */
+ 
+-    return CELL_OK;
++s32 _cellSpursCreateJobQueue(u32 jqRevision, u32 sdkRevision, u32 spurs,
++                             u32 jq_ea, u32 attr_ea)
++{
++    (void)attr_ea;
++    printf("[cellSpursJq] _CreateJobQueue(rev=%u sdk=0x%X spurs=0x%08X jq=0x%08X)\n",
++           jqRevision, sdkRevision, spurs, jq_ea);
++    if (!jq_ea) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    if (jq_ea & 127u) return (s32)CELL_SPURS_JOB_ERROR_ALIGN;
++    JQ_LOCK();
++    JqState* q = jq_find(jq_ea, 1);
++    s32 rc = CELL_OK;
++    if (!q) rc = (s32)CELL_SPURS_JOB_ERROR_NOMEM;
++    else { q->spurs = spurs; q->max_size_desc = 256; jq_note_nspus(spurs); }
++    JQ_UNLOCK();
++    return rc;
+ }
+ 
+-s32 cellSpursJobQueuePush(CellSpursJobQueue* jq, const void* job,
+-                          u32 jobSize, u32 tag, CellSpursJobId* id)
++s32 _cellSpursCreateJobQueueWithJobDescriptorPool(u32 jqRevision, u32 sdkRevision,
++                                                  u32 spurs, u32 jq_ea, u32 attr_ea)
+ {
+-    return jq_push_host(GUEST_PTR(jq, const u32*), job, jobSize, tag, id);
++    (void)attr_ea;
++    printf("[cellSpursJq] _CreateJobQueueWithPool(rev=%u sdk=0x%X spurs=0x%08X jq=0x%08X)\n",
++           jqRevision, sdkRevision, spurs, jq_ea);
++    if (!jq_ea) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    if (jq_ea & 127u) return (s32)CELL_SPURS_JOB_ERROR_ALIGN;
++    JQ_LOCK();
++    JqState* q = jq_find(jq_ea, 1);
++    s32 rc = CELL_OK;
++    if (!q) rc = (s32)CELL_SPURS_JOB_ERROR_NOMEM;
++    else { q->spurs = spurs; q->max_size_desc = 256; jq_note_nspus(spurs); }
++    JQ_UNLOCK();
++    return rc;
+ }
+ 
+-s32 cellSpursJobQueuePushJob(CellSpursJobQueue* jq, const CellSpursJob256* job,
+-                             u32 tag, CellSpursJobId* id)
++static void jq_drain_ports_for(u32 jq_ea)
+ {
+-    return cellSpursJobQueuePush(jq, job, sizeof(CellSpursJob256), tag, id);
++    PortState* list[MAX_PORT];
++    int n = 0;
++    JQ_LOCK();
++    for (int i = 0; i < MAX_PORT && n < MAX_PORT; i++)
++        if (s_ports[i].in_use && s_ports[i].jq == jq_ea) list[n++] = &s_ports[i];
++    JQ_UNLOCK();
++    for (int i = 0; i < n; i++)
++        port_wait_idle(list[i], 1);
+ }
+ 
+-s32 cellSpursJobQueuePort2Create(CellSpursJobQueue* jq, CellSpursJobQueuePort* port)
++s32 cellSpursShutdownJobQueue(CellSpursJobQueue* jq)
+ {
+-    port = GUEST_PTR(port, CellSpursJobQueuePort*);
+-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
+-    if (!jq || !port) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-    *port = *jq; /* Port is just a reference to the queue */
++    u32 ea = (u32)(uintptr_t)jq;
++    if (!ea) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    printf("[cellSpursJq] ShutdownJobQueue(jq=0x%08X)\n", ea);
++    jq_drain_ports_for(ea);
+     return CELL_OK;
+ }
+ 
+-s32 cellSpursJobQueuePort2Destroy(CellSpursJobQueuePort* port)
++s32 cellSpursJoinJobQueue(CellSpursJobQueue* jq, s32* exitCode)
+ {
+-    (void)port;
++    u32 ea = (u32)(uintptr_t)jq;
++    if (!ea) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    if (exitCode) vm_write32((u32)(uintptr_t)exitCode, 0);
++    printf("[cellSpursJq] JoinJobQueue(jq=0x%08X)\n", ea);
++    jq_drain_ports_for(ea);
++    JQ_LOCK();
++    JqState* q = jq_find(ea, 0);
++    if (q) q->in_use = 0;
++    JQ_UNLOCK();
+     return CELL_OK;
+ }
+ 
+-s32 cellSpursJobQueuePort2PushSync(CellSpursJobQueuePort* port,
+-                                   const void* job, u32 jobSize,
+-                                   u32 tag, CellSpursJobId* id)
++/* ---- Port2 -------------------------------------------------------------- */
++
++s32 cellSpursJobQueuePort2Create(CellSpursJobQueuePort2* port, CellSpursJobQueue* jq)
+ {
+-    port = GUEST_PTR(port, CellSpursJobQueuePort*);
+-    if (!port) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-    CellSpursJobQueue jq = *port;
+-    return jq_push_host((const u32*)&jq, job, jobSize, tag, id);
++    u32 p = (u32)(uintptr_t)port;
++    u32 q = (u32)(uintptr_t)jq;
++    printf("[cellSpursJq] Port2Create(port=0x%08X jq=0x%08X)\n", p, q);
++    if (!p || !q) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    if (p & 127u) return (s32)CELL_SPURS_JOB_ERROR_ALIGN;
++    JQ_LOCK();
++    PortState* ps = port_find(p, 1);
++    s32 rc = CELL_OK;
++    if (!ps) rc = (s32)CELL_SPURS_JOB_ERROR_NOMEM;
++    else { ps->jq = q; ps->pending = 0; ps->pending_sync = 0; memset(ps->pending_tag, 0, sizeof ps->pending_tag); }
++    JQ_UNLOCK();
++    return rc;
+ }
+ 
+-s32 cellSpursJobQueueSendSignal(CellSpursJobQueue* jq, CellSpursJobId id)
++s32 cellSpursJobQueuePort2Destroy(CellSpursJobQueuePort2* port)
+ {
+-    (void)jq; (void)id;
+-    /* No-op: jobs are already complete */
++    u32 p = (u32)(uintptr_t)port;
++    if (!p) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    PortState* ps = port_get(p);
++    if (ps) port_wait_idle(ps, 1);
++    JQ_LOCK();
++    ps = port_find(p, 0);
++    if (ps) ps->in_use = 0;
++    JQ_UNLOCK();
+     return CELL_OK;
+ }
+ 
+-s32 cellSpursJobQueueWait(CellSpursJobQueue* jq, CellSpursJobId id)
++static s32 jq_run_job(u32 port_ea, u32 job_ea, u32 size_desc, u32 tag, u32 flag,
++                      const char* what)
+ {
+-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
+-    if (!jq) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-
+-    u32 slot = *jq;
+-    if (slot >= CELL_SPURS_JQ_MAX_QUEUES || !s_queues[slot].in_use)
+-        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-
+-    const JqState* q = &s_queues[slot];
++    static unsigned s_logged = 0;
++
++    if (flag & ~7u) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    if (!port_ea || !job_ea) return (s32)CELL_SPURS_JOB_ERROR_NULL_POINTER;
++    if (job_ea & 15u) return (s32)CELL_SPURS_JOB_ERROR_ALIGN;
++
++    JQ_LOCK();
++    PortState* ps = port_find(port_ea, 0);
++    u32 jq_ea = ps ? ps->jq : 0;
++    JQ_UNLOCK();
++    if (!jq_ea || !ps) {
++        if (PS3_LOG_FIRST(s_logged, 8))
++            printf("[cellSpursJq] %s: unknown port 0x%08X (job 0x%08X)\n", what, port_ea, job_ea);
++        return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    }
+ 
+-    /*
+-     * If no jobs have ever been submitted, treat as an error —
+-     * nothing can complete if nothing was pushed.
+-     */
+-    if (q->submitCount == 0)
+-        return (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
++    u64 ea_raw = be64(job_ea + 0);
++    u32 ea_bin = (u32)(ea_raw & ~7ull);
++    u32 size_bin = (u32)be16(job_ea + 8) << 4;
++    u8  job_type = vm_base[job_ea + 0x2C];
++    if (PS3_LOG_FIRST(s_logged, 8)) {
++        printf("[cellSpursJq] %s port=0x%08X jq=0x%08X job=0x%08X sizeDesc=%u tag=%u flag=0x%X"
++               " bin=0x%08X+%u type=0x%02X\n",
++               what, port_ea, jq_ea, job_ea, size_desc, tag, flag,
++               ea_bin, size_bin, job_type);
++        fflush(stdout);
++    }
++    s_logged++;
+ 
+-    if (!jq_is_completed(q, id))
+-        return (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
++    if (!ea_bin || !size_bin || size_bin > 256 * 1024) {
++        printf("[cellSpursJq] %s: bad job header bin=0x%08X size=%u (job 0x%08X)\n",
++               what, ea_bin, size_bin, job_ea);
++        return (s32)CELL_SPURS_JOB_ERROR_JOB_DESCRIPTOR;
++    }
+ 
++    uint32_t dsz = size_desc ? size_desc : 256u;
++    if (dsz > JQ_DESC_MAX) dsz = JQ_DESC_MAX;
++    uint32_t bsz = dsz < 512u ? 512u : dsz;
++    uint8_t* desc = (uint8_t*)calloc(1, bsz);
++    if (!desc) return (s32)CELL_SPURS_JOB_ERROR_NOMEM;
++    memcpy(desc, vm_base + job_ea, dsz);
++
++    JqJob* j = (JqJob*)calloc(1, sizeof *j);
++    if (!j) { free(desc); return (s32)CELL_SPURS_JOB_ERROR_NOMEM; }
++    j->port = ps;
++    j->job_ea = job_ea;
++    j->tag = (uint8_t)(tag & 15u);
++    j->sync_job = (uint8_t)((flag & 1u) ? 1 : 0);
++    j->image = vm_base + ea_bin;
++    j->image_size = size_bin;
++    j->desc = desc;
++    j->desc_size = dsz;
++    j->desc_buf_size = bsz;
++
++    POOL_LOCK();
++    jq_ensure_workers_locked();
++    if (s_worker_count <= 0) {
++        POOL_UNLOCK();
++        int ran = spu_workload_dispatch_job_desc(j->image, j->image_size,
++                                                 j->desc, j->desc_buf_size,
++                                                 j->job_ea, j->desc_size);
++        free(j->desc);
++        free(j);
++        return ran ? CELL_OK : (s32)CELL_SPURS_JOB_ERROR_JOB_DESCRIPTOR;
++    }
++    while (s_q_count >= JQ_QUEUE_CAP && !(flag & 4u))
++        POOL_WAIT();
++    if (s_q_count >= JQ_QUEUE_CAP) {
++        POOL_UNLOCK();
++        free(j->desc);
++        free(j);
++        return (s32)CELL_SPURS_JOB_ERROR_AGAIN;
++    }
++    ps->pending++;
++    if (flag & 1u) ps->pending_sync++;
++    ps->pending_tag[j->tag]++;
++    s_q_count++;
++    j->next = NULL;
++    if (s_q_tail) s_q_tail->next = j; else s_q_head = j;
++    s_q_tail = j;
++    POOL_SIGNAL();
++    POOL_UNLOCK();
+     return CELL_OK;
+ }
+ 
+-s32 cellSpursJobQueueTryWait(CellSpursJobQueue* jq, CellSpursJobId id)
++s32 _cellSpursJobQueuePort2PushJobBody(CellSpursJobQueuePort2* port, const void* job,
++                                       u64 sizeDesc, u32 tag, u32 flag)
+ {
+-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
+-    if (!jq) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-
+-    u32 slot = *jq;
+-    if (slot >= CELL_SPURS_JQ_MAX_QUEUES || !s_queues[slot].in_use)
+-        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-
+-    const JqState* q = &s_queues[slot];
+-
+-    /* No jobs submitted yet — return BUSY */
+-    if (q->submitCount == 0)
+-        return (s32)CELL_SPURS_JQ_ERROR_BUSY;
++    return jq_run_job((u32)(uintptr_t)port, (u32)(uintptr_t)job,
++                      (u32)sizeDesc, tag, flag, "PushJob");
++}
+ 
+-    if (!jq_is_completed(q, id))
+-        return (s32)CELL_SPURS_JQ_ERROR_BUSY;
++s32 _cellSpursJobQueuePort2CopyPushJobBody(CellSpursJobQueuePort2* port, const void* job,
++                                           u64 sizeDesc, u64 sizeDescFromPool,
++                                           u32 tag, u32 flag)
++{
++    (void)sizeDescFromPool;
++    return jq_run_job((u32)(uintptr_t)port, (u32)(uintptr_t)job,
++                      (u32)sizeDesc, tag, flag, "CopyPushJob");
++}
+ 
++s32 cellSpursJobQueuePort2Sync(CellSpursJobQueuePort2* port, u32 flag)
++{
++    if (flag & ~4u) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    PortState* ps = port_get((u32)(uintptr_t)port);
++    if (!ps) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    if (!port_wait_sync(ps, !(flag & 4u))) return (s32)CELL_SPURS_JOB_ERROR_BUSY;
+     return CELL_OK;
+ }
+ 
+-s32 cellSpursJobQueueGetCount(CellSpursJobQueue* jq, u32* count)
++s32 cellSpursJobQueuePort2PushSync(CellSpursJobQueuePort2* port, u32 tagMask, u32 flag)
+ {
+-    jq = GUEST_PTR(jq, CellSpursJobQueue*);
+-    if (!jq || !count) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-
+-    u32 slot = *jq;
+-    if (slot >= CELL_SPURS_JQ_MAX_QUEUES || !s_queues[slot].in_use)
+-        return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
+-
+-    vm_write32((u32)(uintptr_t)count, s_queues[slot].jobCount);
++    if (flag & ~4u) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    if (!tagMask || (tagMask & 0xFFFF0000u)) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    PortState* ps = port_get((u32)(uintptr_t)port);
++    if (!ps) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    if (!port_wait_tags(ps, tagMask, !(flag & 4u))) return (s32)CELL_SPURS_JOB_ERROR_BUSY;
+     return CELL_OK;
+ }
+ 
+-s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
++s32 cellSpursJobQueuePort2PushFlush(CellSpursJobQueuePort2* port, u32 flag)
+ {
+-    (void)jq;
++    if (flag & ~4u) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    PortState* ps = port_get((u32)(uintptr_t)port);
++    if (!ps) return (s32)CELL_SPURS_JOB_ERROR_INVAL;
++    if (!port_wait_idle(ps, !(flag & 4u))) return (s32)CELL_SPURS_JOB_ERROR_BUSY;
+     return CELL_OK;
+ }
+diff --git a/libs/spurs/cellSpursJq.h b/libs/spurs/cellSpursJq.h
+index 667fc3b..7d73af9 100644
+--- a/libs/spurs/cellSpursJq.h
++++ b/libs/spurs/cellSpursJq.h
+@@ -1,9 +1,10 @@
+ /*
+  * ps3recomp - cellSpursJq HLE
+  *
+- * SPURS Job Queue — advanced SPU job dispatch built on cellSpurs.
+- * Provides job queue creation, enqueue, dequeue, and synchronization.
+- * Stub — management APIs work, no actual SPU execution.
++ * SPURS JobQueue (CRI ADX2 / Wwise style job queues). The queue keeps host
++ * state keyed by the guest EAs; jobs pushed on a Port2 run through the same
++ * SPURS job staging as the job-chain path (spu_workload_dispatch_job), which
++ * uses the title's lifted SPU images or falls back to the SPU interpreter.
+  */
+ 
+ #ifndef PS3RECOMP_CELL_SPURS_JQ_H
+@@ -16,96 +17,58 @@
+ extern "C" {
+ #endif
+ 
+-/* Error codes */
+-#define CELL_SPURS_JQ_ERROR_NOT_INITIALIZED     0x80410A01
+-#define CELL_SPURS_JQ_ERROR_ALREADY_INITIALIZED 0x80410A02
+-#define CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT    0x80410A03
+-#define CELL_SPURS_JQ_ERROR_OUT_OF_MEMORY       0x80410A04
+-#define CELL_SPURS_JQ_ERROR_BUSY                0x80410A05
+-#define CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND       0x80410A06
+-#define CELL_SPURS_JQ_ERROR_QUEUE_FULL          0x80410A07
+-#define CELL_SPURS_JQ_ERROR_QUEUE_EMPTY         0x80410A08
+-#define CELL_SPURS_JQ_ERROR_AGAIN               0x80410A09
+-#define CELL_SPURS_JQ_ERROR_ABORT               0x80410A0A
+-
+-/* Job types */
+-#define CELL_SPURS_JQ_JOB_TYPE_DEFAULT  0
+-#define CELL_SPURS_JQ_JOB_TYPE_MEMORY   1
+-#define CELL_SPURS_JQ_JOB_TYPE_GUARD    2
+-
+-/* Job priority */
+-#define CELL_SPURS_JQ_PRIORITY_HIGH     0
+-#define CELL_SPURS_JQ_PRIORITY_NORMAL   8
+-#define CELL_SPURS_JQ_PRIORITY_LOW      15
+-
+-/* Limits */
+-#define CELL_SPURS_JQ_MAX_QUEUES    16
+-#define CELL_SPURS_JQ_MAX_JOBS      256
+-
+-/* Opaque handle types */
+-typedef u32 CellSpursJobQueue;
+-typedef u32 CellSpursJobQueueHandle;
+-typedef u32 CellSpursJobId;
+-
+-/* Job descriptor */
+-typedef struct CellSpursJob256 {
+-    u64 header;
+-    u64 dmaList[7];
+-    u64 workArea;
+-    u64 eaJobBinary;
+-    u32 sizeDmaList;
+-    u32 sizeJobBinary;
+-    u32 sizeWorkArea;
+-    u32 reserved[3];
+-} CellSpursJob256;
+-
+-typedef struct CellSpursJob128 {
+-    u64 header;
+-    u64 dmaList[3];
+-    u64 workArea;
+-    u64 eaJobBinary;
+-    u32 sizeDmaList;
+-    u32 reserved;
+-} CellSpursJob128;
+-
+-/* Job queue attributes */
+-typedef struct CellSpursJobQueueAttribute {
+-    u32 maxJobs;
+-    u32 maxGrab;
+-    u8  priorities[8]; /* per-SPU priority */
+-    u32 flags;
+-    u32 reserved[4];
+-} CellSpursJobQueueAttribute;
+-
+-/* Job queue port (for connecting event queues) */
+-typedef u32 CellSpursJobQueuePort;
+-
+-/* Functions */
++/* Real SPURS job error codes (cell/spurs/error.h, minor facility 0xA). */
++#define CELL_SPURS_JOB_ERROR_AGAIN              0x80410A01
++#define CELL_SPURS_JOB_ERROR_INVAL              0x80410A02
++#define CELL_SPURS_JOB_ERROR_NOSYS              0x80410A03
++#define CELL_SPURS_JOB_ERROR_NOMEM              0x80410A04
++#define CELL_SPURS_JOB_ERROR_SRCH               0x80410A05
++#define CELL_SPURS_JOB_ERROR_NOENT              0x80410A06
++#define CELL_SPURS_JOB_ERROR_NOEXEC             0x80410A07
++#define CELL_SPURS_JOB_ERROR_DEADLK             0x80410A08
++#define CELL_SPURS_JOB_ERROR_PERM               0x80410A09
++#define CELL_SPURS_JOB_ERROR_BUSY               0x80410A0A
++#define CELL_SPURS_JOB_ERROR_JOB_DESCRIPTOR     0x80410A0B
++#define CELL_SPURS_JOB_ERROR_JOB_DESCRIPTOR_SIZE 0x80410A0C
++#define CELL_SPURS_JOB_ERROR_STAT               0x80410A0F
++#define CELL_SPURS_JOB_ERROR_ALIGN              0x80410A10
++#define CELL_SPURS_JOB_ERROR_NULL_POINTER       0x80410A11
++
++typedef struct CellSpursJobQueueAttribute  { u8 opaque[512]; } CellSpursJobQueueAttribute;
++typedef struct CellSpursJobQueue           { u8 opaque[4096]; } CellSpursJobQueue;
++typedef struct CellSpursJobQueuePort2      { u8 opaque[128]; } CellSpursJobQueuePort2;
++typedef struct CellSpursJobQueueHandle     { u8 opaque[8]; } CellSpursJobQueueHandle;
++
++/* Attribute setup */
+ s32 cellSpursJobQueueAttributeInitialize(CellSpursJobQueueAttribute* attr);
+ s32 cellSpursJobQueueAttributeSetMaxGrab(CellSpursJobQueueAttribute* attr, u32 maxGrab);
+-
+-s32 cellSpursCreateJobQueue(void* spurs, CellSpursJobQueue* jq,
+-                            const CellSpursJobQueueAttribute* attr,
+-                            void* buffer, u32 bufferSize);
+-s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq);
+-
+-s32 cellSpursJobQueuePush(CellSpursJobQueue* jq, const void* job,
+-                          u32 jobSize, u32 tag, CellSpursJobId* id);
+-s32 cellSpursJobQueuePushJob(CellSpursJobQueue* jq, const CellSpursJob256* job,
+-                             u32 tag, CellSpursJobId* id);
+-
+-s32 cellSpursJobQueuePort2Create(CellSpursJobQueue* jq, CellSpursJobQueuePort* port);
+-s32 cellSpursJobQueuePort2Destroy(CellSpursJobQueuePort* port);
+-s32 cellSpursJobQueuePort2PushSync(CellSpursJobQueuePort* port,
+-                                   const void* job, u32 jobSize,
+-                                   u32 tag, CellSpursJobId* id);
+-
+-s32 cellSpursJobQueueSendSignal(CellSpursJobQueue* jq, CellSpursJobId id);
+-s32 cellSpursJobQueueWait(CellSpursJobQueue* jq, CellSpursJobId id);
+-s32 cellSpursJobQueueTryWait(CellSpursJobQueue* jq, CellSpursJobId id);
+-
+-s32 cellSpursJobQueueGetCount(CellSpursJobQueue* jq, u32* count);
+-s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq);
++s32 cellSpursJobQueueAttributeSetSubmitWithEntryLock(CellSpursJobQueueAttribute* attr, u32 enabled);
++s32 cellSpursJobQueueAttributeSetDoBusyWaiting(CellSpursJobQueueAttribute* attr, u32 enabled);
++s32 cellSpursJobQueueAttributeSetIsHaltOnError(CellSpursJobQueueAttribute* attr, u32 enabled);
++s32 cellSpursJobQueueAttributeSetIsJobTypeMemoryCheck(CellSpursJobQueueAttribute* attr, u32 enabled);
++s32 cellSpursJobQueueAttributeSetMaxSizeJobDescriptor(CellSpursJobQueueAttribute* attr, u32 maxSize);
++s32 cellSpursJobQueueAttributeSetGrabParameters(CellSpursJobQueueAttribute* attr,
++                                                 u32 maxNumJobsOnSpu, u32 maxGrab);
++
++/* Lifecycle. The first five arguments are the SDK's; the rest are ignored. */
++s32 _cellSpursCreateJobQueue(u32 jqRevision, u32 sdkRevision, u32 spurs,
++                             u32 jq_ea, u32 attr_ea);
++s32 _cellSpursCreateJobQueueWithJobDescriptorPool(u32 jqRevision, u32 sdkRevision,
++                                                  u32 spurs, u32 jq_ea, u32 attr_ea);
++s32 cellSpursShutdownJobQueue(CellSpursJobQueue* jq);
++s32 cellSpursJoinJobQueue(CellSpursJobQueue* jq, s32* exitCode);
++
++/* Port2 */
++s32 cellSpursJobQueuePort2Create(CellSpursJobQueuePort2* port, CellSpursJobQueue* jq);
++s32 cellSpursJobQueuePort2Destroy(CellSpursJobQueuePort2* port);
++s32 _cellSpursJobQueuePort2PushJobBody(CellSpursJobQueuePort2* port, const void* job,
++                                       u64 sizeDesc, u32 tag, u32 flag);
++s32 _cellSpursJobQueuePort2CopyPushJobBody(CellSpursJobQueuePort2* port, const void* job,
++                                           u64 sizeDesc, u64 sizeDescFromPool,
++                                           u32 tag, u32 flag);
++s32 cellSpursJobQueuePort2Sync(CellSpursJobQueuePort2* port, u32 flag);
++s32 cellSpursJobQueuePort2PushSync(CellSpursJobQueuePort2* port, u32 tagMask, u32 flag);
++s32 cellSpursJobQueuePort2PushFlush(CellSpursJobQueuePort2* port, u32 flag);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/sync/cellSync2.c b/libs/sync/cellSync2.c
+index 419d828..09630ca 100644
+--- a/libs/sync/cellSync2.c
++++ b/libs/sync/cellSync2.c
+@@ -8,6 +8,7 @@
+ 
+ #include "cellSync2.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
++#include "../../runtime/ppu/ppu_context.h"
+ #include "../../runtime/platform/darwin_compat.h"
+ #include <stdio.h>
+ #include <string.h>
+@@ -306,78 +307,126 @@ s32 cellSync2CondSignalAll(CellSync2Cond* cond)
+  * Semaphore
+  * =====================================================================*/
+ 
++static void sem_attr_fill_guest(u32 attr_ea, u32 sdk_version)
++{
++    /* The attribute is a guest big-endian struct. Write it byte-wise through
++     * vm_base so the layout is independent of host endianness. */
++    vm_memset(attr_ea, 0, 128);
++    vm_write32(attr_ea + 0, sdk_version);
++    vm_write16(attr_ea + 4, 0x010Fu);   /* PPU thread | fiber | SPURS task | job | jobqueue job */
++    vm_write16(attr_ea + 6, 1);         /* maxWaiters: 1 (no waiting buffer required) */
++    memcpy(vm_base + attr_ea + 8, "CellSync2Semaphore", 19);
++}
++
++s32 _cellSync2SemaphoreAttributeInitialize(CellSync2SemaphoreAttribute* attr, u32 sdkVersion)
++{
++    u32 ea = (u32)(uintptr_t)attr;
++    if (!ea) return CELL_SYNC2_ERROR_NULL_POINTER;
++    if (ea & 7u) return CELL_SYNC2_ERROR_INVAL;
++    sem_attr_fill_guest(ea, sdkVersion);
++    return CELL_OK;
++}
++
+ s32 cellSync2SemaphoreAttributeInitialize(CellSync2SemaphoreAttribute* attr)
+ {
+-    attr = GUEST_PTR(attr, CellSync2SemaphoreAttribute*);
+-    if (!attr) return CELL_SYNC2_ERROR_NULL_POINTER;
+-    attr->maxWaiters = 32;
+-    attr->maxValue = 0x7FFFFFFF;
++    return _cellSync2SemaphoreAttributeInitialize(attr, 0x330000u);
++}
++
++s32 cellSync2SemaphoreInitialize(CellSync2Semaphore* sem, void* buffer,
++                                 s32 initialValue,
++                                 const CellSync2SemaphoreAttribute* attr)
++{
++    (void)buffer;
++    u32 sem_ea = (u32)(uintptr_t)sem;
++    u32 attr_ea = (u32)(uintptr_t)attr;
++    if (!sem_ea || !attr_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
++    if ((sem_ea & 127u) || (attr_ea & 7u)) return CELL_SYNC2_ERROR_INVAL;
++    if (initialValue > 0x7FFFFF || initialValue < -0x800000) return CELL_SYNC2_ERROR_INVAL;
++    Sync2SemInternal* s = GUEST_PTR(sem_ea, Sync2SemInternal*);
++    memset(s, 0, sizeof(Sync2SemInternal));
++    s->value = initialValue;
++    s->maxValue = 0x7FFFFFFF;
++    s->initialized = 1;
++    fflush(stdout);
++#ifdef _WIN32
++    s->sem = CreateSemaphoreW(NULL, (LONG)initialValue, s->maxValue, NULL);
++    if (!s->sem) return CELL_SYNC2_ERROR_STAT;
++#else
++    if (ps3_sem_init(&s->sem, (unsigned)initialValue) != 0)
++        return CELL_SYNC2_ERROR_STAT;
++#endif
+     return CELL_OK;
+ }
+ 
+ s32 cellSync2SemaphoreInit(CellSync2Semaphore* sem, s32 initialValue,
+                            const CellSync2SemaphoreAttribute* attr)
+ {
+-    attr = GUEST_PTR(attr, const CellSync2SemaphoreAttribute*);
+-    if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
+-
+-    Sync2SemInternal* s = (Sync2SemInternal*)sem;
++    u32 sem_ea = (u32)(uintptr_t)sem;
++    if (!sem_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
++    Sync2SemInternal* s = GUEST_PTR(sem_ea, Sync2SemInternal*);
+     memset(s, 0, sizeof(Sync2SemInternal));
+     s->value = initialValue;
+-    s->maxValue = attr ? attr->maxValue : 0x7FFFFFFF;
++    s->maxValue = 0x7FFFFFFF;
+     s->initialized = 1;
+-
++    fflush(stdout);
+ #ifdef _WIN32
+-    s->sem = CreateSemaphoreW(NULL, initialValue, s->maxValue, NULL);
++    s->sem = CreateSemaphoreW(NULL, (LONG)initialValue, s->maxValue, NULL);
+     if (!s->sem) return CELL_SYNC2_ERROR_STAT;
+ #else
++    (void)attr;
+     if (ps3_sem_init(&s->sem, (unsigned)initialValue) != 0)
+         return CELL_SYNC2_ERROR_STAT;
+ #endif
+-
+     return CELL_OK;
+ }
+ 
+ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
+-                              u64 timeoutUsec)
++                              const void* threadConfig)
+ {
+-    if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
+-    Sync2SemInternal* s = (Sync2SemInternal*)sem;
++    (void)threadConfig;
++    u32 sem_ea = (u32)(uintptr_t)sem;
++    if (!sem_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
++    Sync2SemInternal* s = GUEST_PTR(sem_ea, Sync2SemInternal*);
+     if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+ 
++    extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+     for (u32 i = 0; i < count; i++) {
++        int seconds = 0;
++        for (;;) {
+ #ifdef _WIN32
+-        DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
+-        DWORD rc = WaitForSingleObject(s->sem, ms);
+-        if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
+-        if (rc != WAIT_OBJECT_0) return CELL_SYNC2_ERROR_STAT;
++            DWORD rc = WaitForSingleObject(s->sem, 1000);
++            if (rc == WAIT_OBJECT_0) break;
++            if (rc != WAIT_TIMEOUT) return CELL_SYNC2_ERROR_STAT;
+ #else
+-        if (timeoutUsec == 0) {
+-            ps3_sem_wait(&s->sem);
+-        } else {
+             struct timespec ts;
+             clock_gettime(CLOCK_REALTIME, &ts);
+-            ts.tv_sec  += (time_t)(timeoutUsec / 1000000);
+-            ts.tv_nsec += (long)((timeoutUsec % 1000000) * 1000);
+-            if (ts.tv_nsec >= 1000000000L) {
+-                ts.tv_sec++;
+-                ts.tv_nsec -= 1000000000L;
+-            }
+-            if (ps3_sem_timedwait(&s->sem, &ts) != 0) {
+-                if (errno == ETIMEDOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
+-                return CELL_SYNC2_ERROR_STAT;
++            ts.tv_sec += 1;
++            int rc = ps3_sem_timedwait(&s->sem, &ts);
++            if (rc == 0) break;
++            if (errno != ETIMEDOUT) return CELL_SYNC2_ERROR_STAT;
++#endif
++            seconds++;
++            if (seconds <= 600 && (seconds == 1 || (seconds % 5) == 0)) {
++                const ppu_context* c = g_active_ctx;
++                fprintf(stderr,
++                        "[sync2] sem=0x%08X acquire count=%u blocked %ds "
++                        "ctx=%p tid=%llu lr=0x%08X sp=0x%08X r3=0x%08X\n",
++                        sem_ea, count, seconds, (const void*)c,
++                        c ? (unsigned long long)c->thread_id : 0ull,
++                        c ? (uint32_t)c->lr : 0u, c ? (uint32_t)c->gpr[1] : 0u,
++                        c ? (uint32_t)c->gpr[3] : 0u);
++                fflush(stderr);
+             }
+         }
+-#endif
+     }
+-
+     return CELL_OK;
+ }
+ 
+ s32 cellSync2SemaphoreTryAcquire(CellSync2Semaphore* sem, u32 count)
+ {
+-    if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
+-    Sync2SemInternal* s = (Sync2SemInternal*)sem;
++    u32 sem_ea = (u32)(uintptr_t)sem;
++    if (!sem_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
++    Sync2SemInternal* s = GUEST_PTR(sem_ea, Sync2SemInternal*);
+     if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+ 
+     for (u32 i = 0; i < count; i++) {
+@@ -392,14 +441,16 @@ s32 cellSync2SemaphoreTryAcquire(CellSync2Semaphore* sem, u32 count)
+         }
+ #endif
+     }
+-
+     return CELL_OK;
+ }
+ 
+-s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count)
++s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count,
++                              const void* threadConfig)
+ {
+-    if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
+-    Sync2SemInternal* s = (Sync2SemInternal*)sem;
++    (void)threadConfig;
++    u32 sem_ea = (u32)(uintptr_t)sem;
++    if (!sem_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
++    Sync2SemInternal* s = GUEST_PTR(sem_ea, Sync2SemInternal*);
+     if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+ 
+     for (u32 i = 0; i < count; i++) {
+@@ -409,29 +460,31 @@ s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count)
+         ps3_sem_post(&s->sem);
+ #endif
+     }
+-
+     return CELL_OK;
+ }
+ 
+-s32 cellSync2SemaphoreGetValue(const CellSync2Semaphore* sem, s32* value)
++s32 cellSync2SemaphoreGetCount(CellSync2Semaphore* sem, s32* count)
+ {
+-    if (!sem || !value) return CELL_SYNC2_ERROR_NULL_POINTER;
+-    Sync2SemInternal* s = (Sync2SemInternal*)sem;
++    if (!count) return CELL_SYNC2_ERROR_NULL_POINTER;
++    u32 sem_ea = (u32)(uintptr_t)sem;
++    if (!sem_ea) return CELL_SYNC2_ERROR_NULL_POINTER;
++    Sync2SemInternal* s = GUEST_PTR(sem_ea, Sync2SemInternal*);
+     if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+-
++    int v = 0;
+ #ifdef _WIN32
+-    /* Windows doesn't have a direct "get value" for semaphores.
+-     * Use a 0-timeout wait + release trick, or track internally. */
+-    vm_write32((u32)(uintptr_t)value, (u32)s->value); /* approximate */
++    v = (int)s->value;
+ #else
+-    int v;
+     ps3_sem_getvalue(&s->sem, &v);
+-    vm_write32((u32)(uintptr_t)value, (u32)v);
+ #endif
+-
++    vm_write32((u32)(uintptr_t)count, (u32)v);
+     return CELL_OK;
+ }
+ 
++s32 cellSync2SemaphoreGetValue(const CellSync2Semaphore* sem, s32* value)
++{
++    return cellSync2SemaphoreGetCount((CellSync2Semaphore*)sem, value);
++}
++
+ /* =========================================================================
+  * Queue
+  * =====================================================================*/
+diff --git a/libs/sync/cellSync2.h b/libs/sync/cellSync2.h
+index 75570f5..d011676 100644
+--- a/libs/sync/cellSync2.h
++++ b/libs/sync/cellSync2.h
+@@ -84,18 +84,28 @@ typedef struct CellSync2Semaphore {
+     u8 _opaque[CELL_SYNC2_SEMAPHORE_SIZE];
+ } CellSync2Semaphore;
+ 
++/* Real 128-byte ABI (RPCS3 cellSync2.h / PS3DK sdk/include/cell/sync2/semaphore_types.h). */
+ typedef struct CellSync2SemaphoreAttribute {
+-    u32 maxWaiters;
+-    s32 maxValue;
++    u32  sdkVersion;
++    u16  threadTypes;
++    u16  maxWaiters;
++    char name[32];
++    u8   reserved[88];
+ } CellSync2SemaphoreAttribute;
+ 
++s32 _cellSync2SemaphoreAttributeInitialize(CellSync2SemaphoreAttribute* attr, u32 sdkVersion);
+ s32 cellSync2SemaphoreAttributeInitialize(CellSync2SemaphoreAttribute* attr);
+ s32 cellSync2SemaphoreInit(CellSync2Semaphore* sem, s32 initialValue,
+                            const CellSync2SemaphoreAttribute* attr);
++s32 cellSync2SemaphoreInitialize(CellSync2Semaphore* sem, void* buffer,
++                                 s32 initialValue,
++                                 const CellSync2SemaphoreAttribute* attr);
+ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
+-                              u64 timeoutUsec);
++                              const void* threadConfig);
+ s32 cellSync2SemaphoreTryAcquire(CellSync2Semaphore* sem, u32 count);
+-s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count);
++s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count,
++                              const void* threadConfig);
++s32 cellSync2SemaphoreGetCount(CellSync2Semaphore* sem, s32* count);
+ s32 cellSync2SemaphoreGetValue(const CellSync2Semaphore* sem, s32* value);
+ 
+ /* ---------------------------------------------------------------------------
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+index 382b3fe..eeec6b4 100644
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -950,6 +950,8 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
+             fileNum = enumerate_save_files(save_path, fileList, file_list_max);
+         }
+     }
++    printf("[cellSaveData] %s dir='%s' new=%d files=%u/%u\n",
++           is_save ? "SAVE" : "LOAD", dirName, is_new, fileNum, file_list_max);
+ 
+     CellSaveDataStatGet statGet;
+     memset(&statGet, 0, sizeof(statGet));
+@@ -1718,3 +1720,9 @@ s32 cellSaveDataUserAutoLoad(u32 version, u32 userId, const char* dirName,
+     return cellSaveDataAutoLoad(version, dirName, errDialog, setBuf,
+                                 funcStat, funcFile, container, NULL);
+ }
++
++s32 cellSaveDataEnableOverlay(s32 enable)
++{
++    (void)enable;
++    return CELL_OK;
++}
+diff --git a/libs/system/cellSaveData.h b/libs/system/cellSaveData.h
+index 53bbaf8..71e80e8 100644
+--- a/libs/system/cellSaveData.h
++++ b/libs/system/cellSaveData.h
+@@ -16,6 +16,7 @@ extern "C" {
+ 
+ /* Configure committed callback scratch before guest execution. */
+ s32 cellSaveData_set_scratch_region(u32 base, u32 size);
++s32 cellSaveDataEnableOverlay(s32 enable);
+ 
+ /* ---------------------------------------------------------------------------
+  * Constants
+diff --git a/libs/system/sysPrxForUser.c b/libs/system/sysPrxForUser.c
+index 05c8b49..91308d7 100644
+--- a/libs/system/sysPrxForUser.c
++++ b/libs/system/sysPrxForUser.c
+@@ -1313,6 +1313,13 @@ s32 console_write(const void* buf, u32 len)
+  * Process info
+  * -----------------------------------------------------------------------*/
+ 
++/* _sys_spu_printf_initialize: the SPU printf server is started by the title;
++ * there is no per-title state to set up in this runtime. */
++s32 _sys_spu_printf_initialize(void)
++{
++    return CELL_OK;
++}
++
+ s32 sys_process_get_paramsfo(void* buf)
+ {
+     /* PARAM.SFO data — return a minimal valid SFO with title ID */
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index d8b30e2..0886bce 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -199,6 +199,19 @@ int cellGcm_take_flip_pending(void)
+     return v;
+ }
+ 
++/* RESC-registered titles (Dragon's Crown) never call cellGcmSetDisplayBuffer:
++ * they render into the main surface and flip via cellRescSetConvertAndFlip.
++ * Signal the ticker to present the current draw-engine surface (the draw
++ * engine's present falls back to eng_current_surface when display buffer 0
++ * has no registration). */
++s32 cellGcmRescFlip(void)
++{
++    s_current_display_buffer_id = 0;
++    s_flip_pending = 1;
++    s_flip_request_count++;
++    return CELL_OK;
++}
++
+ 
+ /* The two JUMP encodings of the RSX FIFO: the old 0x20000000 | offset, and the new offset | 1 (the low two bits are 01
+  * and the top three are 000, so the offset is the whole word with those bits cleared). Returns 1 and the target for
+@@ -1216,6 +1229,11 @@ void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+  * the callback IS the flip interrupt -- no flip, no callback. */
+ void cellGcmTickFlip(void)
+ {
++    /* A queued RESC flip completes on this beat, releasing a title blocked in
++     * cellRescSetWaitFlip before it draws the next frame into the same
++     * surface. */
++    extern void cellRescVBlankTick(void);
++    cellRescVBlankTick();
+     if (gcm_flip_adaptive()) { gcm_flip_adaptive_poll(); return; }
+     /* Same rule as cellGcm_request_tick: a flip still ahead of the drain has
+      * not happened yet. */
+diff --git a/libs/video/cellGcmSys.h b/libs/video/cellGcmSys.h
+index eab83e1..d31d45d 100644
+--- a/libs/video/cellGcmSys.h
++++ b/libs/video/cellGcmSys.h
+@@ -266,6 +266,7 @@ s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
+ 
+ /* NID: 0xEAA52F23 */
+ s32 cellGcmSetFlipCommand(u32 bufferId);
++s32 cellGcmRescFlip(void);
+ 
+ /* NID: 0xD01B570F */
+ s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelValue);
+diff --git a/libs/video/cellResc.c b/libs/video/cellResc.c
+index 14e50ea..0a60664 100644
+--- a/libs/video/cellResc.c
++++ b/libs/video/cellResc.c
+@@ -12,6 +12,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include "ps3emu/log_first.h"
++#include "../../runtime/platform/win32_compat.h"   /* Sleep on POSIX */
+ 
+ /* ---------------------------------------------------------------------------
+  * Internal state
+@@ -29,11 +30,13 @@ static CellRescDsts s_dsts[4]; /* one per display mode */
+ static u32 s_flip_handler_opd = 0;
+ static u32 s_vblank_handler_opd = 0;
+ static u32 s_flip_target = 0;   /* display buffer the next convert-and-flip presents */
+-static s32 s_flip_status = 0;
++static volatile s32 s_flip_status = 0;   /* 0 DONE, 1 WAITING */
++static volatile s32 s_flip_requested = 0; /* flip queued, awaiting a vblank */
+ static u64 s_last_flip_time = 0;
+ static float s_aspect_h = 1.0f;
+ static float s_aspect_v = 1.0f;
+ static float s_pal_ratio = 0.5f;
++static s32 s_register_count = 0;
+ 
+ /* ---------------------------------------------------------------------------
+  * API implementations
+@@ -56,6 +59,7 @@ s32 cellRescInit(const CellRescInitConfig* initConfig)
+     s_vblank_handler_opd = 0;
+     s_flip_target = 0;
+     s_flip_status = 0;
++    s_flip_requested = 0;
+     s_last_flip_time = 0;
+     s_aspect_h = 1.0f;
+     s_aspect_v = 1.0f;
+@@ -175,8 +179,9 @@ s32 cellRescSetDsts(u32 displayMode, const CellRescDsts* dsts)
+     return CELL_OK;
+ }
+ 
+-s32 cellRescSetConvertAndFlip(s32 index)
++s32 cellRescSetConvertAndFlip(void* con, s32 index)
+ {
++    (void)con;
+     if (!s_initialized)
+         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
+ 
+@@ -194,24 +199,26 @@ s32 cellRescSetConvertAndFlip(s32 index)
+      * real conversion draw if a title ever needs RESC's PAL/interlace modes
+      * rather than a plain scale. */
+     extern s32 cellGcmSetFlipCommand(u32 bufferId);
++    extern s32 cellGcmRescFlip(void);
+     extern u32 cellGcm_display_buffer_count(void);
++    /* The flip is not complete when this returns: like RESC on hardware it
++     * completes at the next vblank. Mark it pending before requesting the
++     * present so a tick cannot complete the previous flip in between. */
++    __atomic_store_n(&s_flip_requested, 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_flip_status, 1, __ATOMIC_RELEASE);
+     u32 nbuf = cellGcm_display_buffer_count();
+     if (nbuf) {
+         cellGcmSetFlipCommand(s_flip_target % nbuf);
+         s_flip_target = (u32)((s_flip_target + 1) % nbuf);
++    } else {
++        cellGcmRescFlip();
+     }
+ 
+-    s_flip_status = 0;      /* flip complete */
+-    s_last_flip_time++;
+-
+     { static int n = 0;
+       if (PS3_LOG_FIRST(n, 4))
+           printf("[cellResc] SetConvertAndFlip(src=%d) -> flip, %u display buffer(s)\n",
+                  index, nbuf); }
+ 
+-    if (s_flip_handler_opd)
+-        ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+-
+     return CELL_OK;
+ }
+ 
+@@ -249,22 +256,32 @@ s32 cellRescGetLastFlipTime(u64* time)
+ 
+ void cellRescResetFlipStatus(void)
+ {
+-    s_flip_status = 1; /* waiting for next flip */
++    /* Arm the status the game will wait on. If the flip already completed
++     * before this ran, leave it DONE rather than waiting for a flip that has
++     * already been shown. */
++    if (__atomic_load_n(&s_flip_requested, __ATOMIC_ACQUIRE))
++        __atomic_store_n(&s_flip_status, 1, __ATOMIC_RELEASE);
+ }
+ 
+ s32 cellRescGetFlipStatus(void)
+ {
+-    /* Auto-complete pending flips when polled, so games don't stall
+-     * waiting for events in the null renderer. */
+-    if (s_flip_status == 1) {
+-        s_flip_status = 0;
+-        s_last_flip_time++;
+-        if (s_flip_handler_opd)
+-            ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+-        if (s_vblank_handler_opd)
+-            ps3_invoke_guest(s_vblank_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+-    }
+-    return s_flip_status;
++    return __atomic_load_n(&s_flip_status, __ATOMIC_ACQUIRE);
++}
++
++/* Called from the vblank ticker after a spin. The guest may be blocked in
++ * cellRescSetWaitFlip; it must stay blocked until the frame that was queued
++ * before the flip has been shown, not race ahead and draw the next frame into
++ * the same RESC source buffer. */
++void cellRescVBlankTick(void)
++{
++    if (!__atomic_exchange_n(&s_flip_requested, 0, __ATOMIC_ACQ_REL))
++        return;
++    __atomic_store_n(&s_flip_status, 0, __ATOMIC_RELEASE);
++    s_last_flip_time++;
++    if (s_flip_handler_opd)
++        ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
++    if (s_vblank_handler_opd)
++        ps3_invoke_guest(s_vblank_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+ }
+ 
+ s32 cellRescSetPalInterpolateDropFlexRatio(float ratio)
+@@ -292,9 +309,75 @@ s32 cellRescCreateInterlaceTable(void* buf, float ea, u32 tableLen, s32 depth)
+     return CELL_OK;
+ }
+ 
++s32 cellRescVideoOutResolutionId2RescBufferMode(u32 resolutionId, u32* bufferMode)
++{
++    if (!bufferMode || !resolutionId)
++        return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
++    u32 mode;
++    switch (resolutionId) {
++    case 1:  mode = CELL_RESC_1920x1080; break;  /* CELL_VIDEO_OUT_RESOLUTION_1080 */
++    case 2:  mode = CELL_RESC_1280x720;  break;  /* CELL_VIDEO_OUT_RESOLUTION_720 */
++    case 4:  mode = CELL_RESC_720x480;   break;  /* CELL_VIDEO_OUT_RESOLUTION_480 */
++    case 5:  mode = CELL_RESC_720x576;   break;  /* CELL_VIDEO_OUT_RESOLUTION_576 */
++    default: return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
++    }
++    vm_write32((u32)(uintptr_t)bufferMode, mode);
++    printf("[cellResc] VideoOutResolutionId2RescBufferMode(%u) -> 0x%X\n", resolutionId, mode);
++    return CELL_OK;
++}
++
++s32 cellRescGcmSurface2RescSrc(const void* gcmSurface, CellRescSrc* rescSrc)
++{
++    u32 surf_ea = (u32)(uintptr_t)gcmSurface;
++    u32 out_ea  = (u32)(uintptr_t)rescSrc;
++    if (!surf_ea || !out_ea)
++        return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
++
++    /* Guest big-endian CellGcmSurface (60 bytes). */
++    u8 color_format = vm_base[surf_ea + 2];
++    u8 color_target = vm_base[surf_ea + 3];
++    if (color_target > 3) color_target = 0;
++    u32 offset = vm_read32(surf_ea + 8 + color_target * 4);
++    u32 pitch  = vm_read32(surf_ea + 24 + color_target * 4);
++    u16 width  = vm_read16(surf_ea + 52);
++    u16 height = vm_read16(surf_ea + 54);
++
++    vm_write32(out_ea + 0, color_format);
++    vm_write32(out_ea + 4, pitch);
++    vm_write16(out_ea + 8, width);
++    vm_write16(out_ea + 10, height);
++    vm_write32(out_ea + 12, offset);
++    printf("[cellResc] GcmSurface2RescSrc: fmt=%u pitch=%u %ux%u offset=0x%X\n",
++           color_format, pitch, width, height, offset);
++    return CELL_OK;
++}
++
++void cellRescSetWaitFlip(void* con)
++{
++    (void)con;
++    /* rescSetWaitFlip == gcmSetWaitFlip: block until the queued flip is
++     * shown at a vblank, then return. Without this the title loops ahead and
++     * queues several frames of draws into the same RESC source surface before
++     * the display takes one, so each presented frame contains later frames
++     * drawn on top of it (visible on the early boot fade logos). */
++    for (int i = 0; i < 64 && __atomic_load_n(&s_flip_status, __ATOMIC_ACQUIRE) == 1; i++)
++        Sleep(1);
++}
++
++void cellRescSetRegisterCount(s32 regCount)
++{
++    s_register_count = regCount;
++}
++
++s32 cellRescGetRegisterCount(void)
++{
++    return s_register_count;
++}
++
+ s32 cellRescAdjustAspectRatio(float horizontal, float vertical)
+ {
+-    printf("[cellResc] AdjustAspectRatio(h=%.2f, v=%.2f)\n", horizontal, vertical);
++    { static int _n; if (PS3_LOG_FIRST(_n, 2))
++        printf("[cellResc] AdjustAspectRatio(h=%.2f, v=%.2f)\n", horizontal, vertical); }
+ 
+     if (!s_initialized)
+         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
+diff --git a/libs/video/cellResc.h b/libs/video/cellResc.h
+index 1fcd485..505ef49 100644
+--- a/libs/video/cellResc.h
++++ b/libs/video/cellResc.h
+@@ -84,6 +84,26 @@ typedef struct CellRescDsts {
+     u32 heightAlign;
+ } CellRescDsts;
+ 
++/* CellGcmSurface, as the SDK lays it out (60 bytes). */
++typedef struct CellRescGcmSurface {
++    u8  type;
++    u8  antiAlias;
++    u8  colorFormat;
++    u8  colorTarget;
++    u8  colorLocation[4];
++    u32 colorOffset[4];
++    u32 colorPitch[4];
++    u8  depthFormat;
++    u8  depthLocation;
++    u8  pad[2];
++    u32 depthOffset;
++    u32 depthPitch;
++    u16 width;
++    u16 height;
++    u16 x;
++    u16 y;
++} CellRescGcmSurface;
++
+ /* ---------------------------------------------------------------------------
+  * Functions
+  * -----------------------------------------------------------------------*/
+@@ -99,7 +119,12 @@ s32 cellRescSetBufferAddress(void* colorBuf, void* vertexBuf, void* fragmentBuf)
+ 
+ s32 cellRescSetSrc(s32 index, const CellRescSrc* src);
+ s32 cellRescSetDsts(u32 displayMode, const CellRescDsts* dsts);
+-s32 cellRescSetConvertAndFlip(s32 index);
++s32 cellRescSetConvertAndFlip(void* con, s32 index);
++void cellRescSetWaitFlip(void* con);
++s32 cellRescVideoOutResolutionId2RescBufferMode(u32 resolutionId, u32* bufferMode);
++s32 cellRescGcmSurface2RescSrc(const void* gcmSurface, CellRescSrc* rescSrc);
++void cellRescSetRegisterCount(s32 regCount);
++s32 cellRescGetRegisterCount(void);
+ 
+ s32 cellRescSetFlipHandler(void (*handler)(u32));
+ s32 cellRescSetVBlankHandler(void (*handler)(u32));
+diff --git a/libs/video/rsx_vulkan_encode.inc b/libs/video/rsx_vulkan_encode.inc
+index adc5281..f298782 100644
+--- a/libs/video/rsx_vulkan_encode.inc
++++ b/libs/video/rsx_vulkan_encode.inc
+@@ -2871,9 +2871,10 @@ static void eng_submit(u32 present_surface, int wait)
+             /* At most one pair per two refreshes, including when the
+              * game's own cap is disabled. A slower game sets the spacing
+              * instead. Never catch up after a stalled or skipped frame. */
+-            static double refresh_ms, next_check;
++            static double refresh_ms = 16.6667, next_check;
+             double now=eng_now_ms();
+             if (now>=next_check) {
++#ifdef _WIN32
+                 MONITORINFOEXW mi={0};
+                 DEVMODEW dm={0};
+                 mi.cbSize=sizeof mi;
+@@ -2882,6 +2883,26 @@ static void eng_submit(u32 present_surface, int wait)
+                     EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm) &&
+                     dm.dmDisplayFrequency>=40 && dm.dmDisplayFrequency<=1000)
+                     refresh_ms=1000.0/dm.dmDisplayFrequency;
++#else
++                /* Android/SDL: the current display mode, or the refresh the
++                 * port asked for in DCP3_DISPLAY_HZ when SDL's rate lags. */
++                const char* hz = getenv("DCP3_DISPLAY_HZ");
++                double r = (hz && *hz) ? atof(hz) : 0.0;
++                if (r < 40.0 || r > 1000.0) {
++                    const SDL_DisplayMode* dm = NULL;
++                    if (eng_sdl_video()) {
++                        SDL_DisplayID d = s_hwnd ? SDL_GetDisplayForWindow(s_hwnd) : 0;
++                        if (!d) d = SDL_GetPrimaryDisplay();
++                        if (d) {
++                            dm = SDL_GetCurrentDisplayMode(d);
++                            if (!dm) dm = SDL_GetDesktopDisplayMode(d);
++                        }
++                    }
++                    r = dm && dm->refresh_rate >= 40.0f && dm->refresh_rate <= 1000.0f
++                        ? (double)dm->refresh_rate : 0.0;
++                }
++                if (r >= 40.0 && r <= 1000.0) refresh_ms = 1000.0 / r;
++#endif
+                 next_check=now+2000.0;
+             }
+             const double target=s_fg_last+(s_fg_original ? s_fg_period : 2.0*refresh_ms);
+diff --git a/libs/video/rsx_vulkan_engine.c b/libs/video/rsx_vulkan_engine.c
+index ba83cdb..8ef1927 100644
+--- a/libs/video/rsx_vulkan_engine.c
++++ b/libs/video/rsx_vulkan_engine.c
+@@ -271,7 +271,7 @@ static float s_scale = 1.0f;
+  * any of this is in effect; s_up_mode: the upscaler, as this engine has it. */
+ static float s_out_scale = 1.0f;
+ static int s_split, s_up_mode;
+-#if defined(_WIN32) && defined(PS3RECOMP_VK_FSR3)
++#if (defined(_WIN32) || defined(__ANDROID__)) && defined(PS3RECOMP_VK_FSR3)
+ #define ENG_VK_FG 1
+ static int s_vk_fg, s_vk_dlss;
+ #endif
+@@ -335,7 +335,11 @@ static void eng_read_scale(void)
+ #ifdef ENG_VK_FG
+     s_vk_fg = rsx_framegen_mode()==1 && (asked == RSX_UPSCALE_OFF || asked == RSX_UPSCALE_FSR3 ||
+                                          asked == RSX_UPSCALE_DLSS);
++#ifdef _WIN32
+     s_vk_dlss = asked == RSX_UPSCALE_DLSS;
++#else
++    s_vk_dlss = 0;
++#endif
+     if (s_vk_dlss || (s_vk_fg && asked == RSX_UPSCALE_OFF)) asked = RSX_UPSCALE_FSR3;
+ #endif
+     s_up_mode = asked;
+diff --git a/libs/video/rsx_vulkan_fsr3.cpp b/libs/video/rsx_vulkan_fsr3.cpp
+index 732ef74..a829ac0 100644
+--- a/libs/video/rsx_vulkan_fsr3.cpp
++++ b/libs/video/rsx_vulkan_fsr3.cpp
+@@ -57,10 +57,12 @@
+ /* the shaders: third_party/fidelityfx_vk/gen_ffx_shaders.py, in place of the
+  * SDK's FidelityFX_SC permutation tables */
+ #include "ffx_fsr3upscaler_vk.h"
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__ANDROID__)
+ #include <FidelityFX/host/ffx_frameinterpolation.h>
+ #include <FidelityFX/host/ffx_opticalflow.h>
+ #include "ffx_shaders_vk.h"
++#endif
++#ifdef _WIN32
+ #ifdef PS3RECOMP_DLSS
+ #define NOMINMAX
+ #include <windows.h>
+@@ -271,7 +273,7 @@ bool wait_ring(uint64_t fence)
+ extern "C" FfxErrorCode ffxGetPermutationBlobByIndex(FfxEffect effect, FfxPass pass, FfxBindStage, uint32_t options,
+                                                      FfxShaderBlob* out)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__ANDROID__)
+     if (effect == FFX_EFFECT_FRAMEINTERPOLATION && (unsigned)pass < FFX_FRAMEINTERPOLATION_PASS_COUNT) {
+         memcpy(out, &ffx_fi_blobs[(options & (1u << 2)) != 0][pass], sizeof *out);
+         return FFX_OK;
+@@ -362,7 +364,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL rsx_ffx_vkGetDeviceProcAddr(VkDevice d,
+ 
+ /* ---- the engine's side (rsx_vulkan_fsr3.h) ---- */
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__ANDROID__)
+ #include "rsx_vulkan_windows.inc"
+ #endif
+ extern "C" int rsx_vk_fsr3_built(void) { return 1; }
+@@ -397,8 +399,10 @@ extern "C" int rsx_vk_fsr3_dispatch(const rsx_vk_fsr3_frame* f)
+         F.failed = true;
+         return 0;
+     }
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__ANDROID__)
+     if (f->generate) fg_prepare(f);
++#endif
++#ifdef _WIN32
+ #ifdef PS3RECOMP_DLSS
+     if (f->dlss && !N.failed) {
+         if (dlss_run(f)) return 1;
+@@ -470,8 +474,10 @@ extern "C" int rsx_vk_fsr3_dispatch(const rsx_vk_fsr3_frame* f)
+ 
+ extern "C" void rsx_vk_fsr3_release(void)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__ANDROID__)
+     fg_destroy();
++#endif
++#ifdef _WIN32
+ #ifdef PS3RECOMP_DLSS
+     dlss_destroy();
+ #endif
+diff --git a/libs/video/rsx_vulkan_fsr3.h b/libs/video/rsx_vulkan_fsr3.h
+index 9b16d76..6b4e27c 100644
+--- a/libs/video/rsx_vulkan_fsr3.h
++++ b/libs/video/rsx_vulkan_fsr3.h
+@@ -39,10 +39,8 @@ typedef struct rsx_vk_fsr3_frame {
+     VkCommandBuffer cb;
+     VkImage color, depth, motion, out;
+     uint32_t w, h, ow, oh;
+-#ifdef _WIN32
+     VkImageView color_view, depth_view, motion_view, out_view;
+     int dlss, generate;
+-#endif
+     float jx, jy;                    /* the jitter the scene was drawn with, scene pixels (x right, y down) */
+     float dt_ms;                     /* since the last upscaled frame */
+     int reset;                       /* no usable history (a cut, a new size, the first frame) */
+@@ -60,7 +58,7 @@ void rsx_vk_fsr3_set_device(const rsx_vk_fsr3_device* d);
+  * descriptor sets of its own. 0 when it failed (logged): FSR stays off for
+  * the run. */
+ int  rsx_vk_fsr3_dispatch(const rsx_vk_fsr3_frame* f);
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__ANDROID__)
+ int rsx_vk_interpolate(VkCommandBuffer cb, VkImage current, VkImage hudless, VkImage output,
+                        uint32_t w, uint32_t h, uint64_t fence);
+ void rsx_vk_interpolation_gap(void);
+diff --git a/libs/video/rsx_vulkan_upscale.inc b/libs/video/rsx_vulkan_upscale.inc
+index d5c78e4..57d434d 100644
+--- a/libs/video/rsx_vulkan_upscale.inc
++++ b/libs/video/rsx_vulkan_upscale.inc
+@@ -751,8 +751,22 @@ static void eng_two_clear(void)
+     if (r->kind == ENG_REC_CLEAR_COLOR) {
+         EngObj* d = eng_obj(r->rt[0]);
+         if (!d || d->kind != OBJ_COLOR || !d->disp) return;
+-        if (d->out_draw && d->out) r->rt[0] = d->out;
+-        else { if (!d->res_fresh) s_read_epoch++; d->res_fresh = 1; }
++        if (d->out_draw && d->out) {
++            r->rt[0] = d->out;
++        } else {
++            if (!d->res_fresh) s_read_epoch++;
++            d->res_fresh = 1;
++            /* With upscaling, the frame's first unblended draw moves to the
++             * frame-size image d->out (a menu or splash screen never touches
++             * the scene-sized target). Clear that image too: clearing only
++             * d leaves the previous frame in d->out, so every splash screen
++             * accumulates on top of the last (boot logos and status screens). */
++            if (d->out && eng_obj(d->out) && s_rec_count < ENG_MAX_RECORDS) {
++                EngRecord* oc = &s_rec[s_rec_count++];
++                *oc = *r;
++                oc->rt[0] = d->out;
++            }
++        }
+     } else if ((r->kind == ENG_REC_CLEAR_DS || r->kind == ENG_REC_CLEAR_DS_RECT) && r->depth == s_zscene &&
+                (r->clear_flags & RSX_BE_CLEAR_DEPTH)) {
+         eng_depth_keep_before_last();
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 0e27f19..d6616f7 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -373,13 +373,19 @@ static int stutter_ms(void)
+ extern "C" int ppu_waitprof_on(void)
+ {
+     static int on = -1;
+-    if (on < 0) on = (getenv("PPU_WAITPROF") || stutter_ms() > 0) ? 1 : 0;
++    if (on < 0) {
++        const char* e = getenv("PPU_WAITPROF");
++        on = ((e && e[0] && e[0] != '0') || stutter_ms() > 0) ? 1 : 0;
++    }
+     return on;
+ }
+ static int waitprof_report_on(void)
+ {
+     static int on = -1;
+-    if (on < 0) on = getenv("PPU_WAITPROF") ? 1 : 0;
++    if (on < 0) {
++        const char* e = getenv("PPU_WAITPROF");
++        on = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
+     return on;
+ }
+ 
+@@ -576,6 +582,18 @@ extern "C" void ppu_waitprof_report(double window_s)
+     }
+ }
+ 
++/* Active guest context for handlers that take floating-point arguments.
++ * The generic handler call below passes only the integer register file, so a
++ * handler with a float parameter (cellAudioAddData's volume) reads it through
++ * this accessor instead of an uninitialised FPR save slot. */
++static thread_local ppu_context* tls_hle_ctx;
++extern "C" int ps3_hle_guest_fpr(unsigned idx, float* out)
++{
++    if (!tls_hle_ctx || !out || idx >= 32) return 0;
++    *out = (float)tls_hle_ctx->fpr[idx];
++    return 1;
++}
++
+ extern "C" __attribute__((noinline)) void ps3_hle_call_full(uint32_t nid, ppu_context* ctx, void* ra);
+ 
+ /* The full call is a function of its own: it keeps 2 KB of diagnostics on the
+@@ -1166,8 +1184,11 @@ extern "C" __attribute__((noinline)) void ps3_hle_call_full(uint32_t nid, ppu_co
+                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
+     }
+     hle_generic fn = (hle_generic)e->handler;
++    ppu_context* prev_hle_ctx = tls_hle_ctx;
++    tls_hle_ctx = ctx;
+     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
+                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
++    tls_hle_ctx = prev_hle_ctx;
+     ctx->gpr[3] = r;   /* PPC return value */
+     { unsigned t = (unsigned)ctx->thread_id;
+       if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index b270fce..22eec4e 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -975,6 +975,24 @@ extern "C" void ppu_resv_register(ppu_context* c)
+  * while calling out every pass. Reading a pinned lr as "no calls since
+  * entry" narrowed a search to the wrong loop once already. lr names the
+  * last DIRECT call site and nothing more. */
++extern "C" const char* g_hle_inflight[64];
++extern "C" uint32_t g_sc_inflight[];
++extern "C" void ppu_report_thread_summary(void)
++{
++    long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE);
++    fprintf(stderr, "[threads] %ld registered guest threads\n", n);
++    for (long i = 0; i < n; i++) {
++        ppu_context* c = g_resv_ctxs[i];
++        if (!c) continue;
++        unsigned t = (unsigned)c->thread_id;
++        const char* hle = t < 64 ? g_hle_inflight[t] : nullptr;
++        unsigned sc = t < 64 ? g_sc_inflight[t] : 0;
++        fprintf(stderr,
++                "[threads] tid=%-3u lr=0x%08X cia=0x%08X sp=0x%08X r3=0x%08X r13=0x%08X hle=%s sc=%u\n",
++                t, (uint32_t)c->lr, (uint32_t)c->cia, (uint32_t)c->gpr[1],
++                (uint32_t)c->gpr[3], (uint32_t)c->gpr[13], hle ? hle : "-", sc);
++    }
++}
+ extern "C" void ppu_report_guest_lrs(void)
+ {
+     long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE);
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index ae93139..7a89cfd 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -319,9 +319,11 @@ static void spu_honour_stop_request(spu_context* ctx)
+ 
+ /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
+  * (via spu_halt), 0 if it returned normally. */
++int spu_policy_service(spu_context* ctx);
+ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+ {
+     const uint64_t fpcr_outer = spu_float_mode_enter();   /* not modified after setjmp */
++    g_spu_policy_service_hook = spu_policy_service;       /* interpreter parity */
+     int halted = 0;
+     /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
+      * with r3/r4 zeroed in SOME runs while the jm2 runner sets them -- count
+@@ -615,6 +617,43 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
+  * ===========================================================================*/
+ extern uint8_t* vm_base;
+ 
++/* SPURS kernel services used by policy modules: exit-to-kernel and
++ * select-workload. Lifted policy code reaches these through
++ * spu_indirect_branch; interpreter runs reach them from spu_interp_run_until
++ * before it fetches an instruction. Returns 1 when the pc was handled. */
++int spu_policy_service(spu_context* ctx)
++{
++    if (!ctx || !ctx->policy_mode) return 0;
++    extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited;
++    if (ctx->pc == SPURS_PM_EXIT_TO_KERNEL_LS) {
++        g_spurs_pm_exited = 1;
++        { static SPU_THREAD_LOCAL int s_t = -1; if (s_t < 0) s_t = getenv("SPURS_PM_TRACE") ? 1 : 0;
++          if (s_t) { static SPU_THREAD_LOCAL unsigned long _n = 0; unsigned long n = ++_n;
++            if (n <= 64 || (n & 0xFFF) == 0)
++                fprintf(stderr, "[spurs-pm] exit-to-kernel#%lu (r3=0x%08X polls=%u)\n",
++                        n, ctx->gpr[3]._u32[0], g_spurs_pm_polls); } }
++        ctx->status = SPU_STATUS_STOPPED_BY_STOP;
++        spu_halt(ctx);
++        return 1;
++    }
++    if (ctx->pc == SPURS_PM_SELECT_WORKLOAD_LS) {
++        unsigned n = ++g_spurs_pm_polls;
++        { static SPU_THREAD_LOCAL int s_t = -1;
++          if (s_t < 0) s_t = getenv("SPURS_PM_TRACE") ? 1 : 0;
++          static volatile unsigned s_poll_logs;
++          if (s_t && (n <= 4 || (n % 4096) == 0) && s_poll_logs++ < 64)
++              fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> continue\n",
++                      n, ctx->gpr[3]._u32[0]); }
++        ctx->gpr[3] = spu_make_preferred_u32(0);
++        { const uint32_t sp = ((uint32_t)ctx->ls[0x1C4] << 24) | ((uint32_t)ctx->ls[0x1C5] << 16) |
++                              ((uint32_t)ctx->ls[0x1C6] << 8) | ctx->ls[0x1C7];
++          if (sp) memcpy(ctx->ls + 0x100, vm_base + sp, 0x80); }
++        ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++        return 1;
++    }
++    return 0;
++}
++
+ /* The spinlock guarding all atomic line ops now lives in spu_coherency.c as
+  * spu_lockline_lock/unlock. It used to be a file-static here, which serialized
+  * SPU against SPU but left the PPU free to store into a line in the middle of
+@@ -2919,48 +2958,7 @@ void spu_indirect_branch(spu_context* ctx)
+     /* SPURS kernel services (policy-module runs only): the HLE kernel plants
+      * these two reserved addresses as exitToKernelAddr / selectWorkloadAddr in
+      * the SpursKernelContext (spurs_policy.c). */
+-    if (ctx->policy_mode) {
+-        extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited;
+-        if (ctx->pc == SPURS_PM_EXIT_TO_KERNEL_LS) {
+-            /* Module exit: the workload returned to the kernel (drained/yield).
+-             * Print gated: fires once per policy run = thousands/sec. */
+-            g_spurs_pm_exited = 1;
+-            { static SPU_THREAD_LOCAL int s_t = -1; if (s_t < 0) s_t = getenv("SPURS_PM_TRACE") ? 1 : 0;
+-              if (s_t) { static SPU_THREAD_LOCAL unsigned long _n = 0; unsigned long n = ++_n;
+-                if (n <= 64 || (n & 0xFFF) == 0)
+-                    fprintf(stderr, "[spurs-pm] exit-to-kernel#%lu (r3=0x%08X polls=%u)\n",
+-                            n, ctx->gpr[3]._u32[0], g_spurs_pm_polls); } }
+-            ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+-            spu_halt(ctx);
+-            return;
+-        }
+-        if (ctx->pc == SPURS_PM_SELECT_WORKLOAD_LS) {
+-            /* cellSpursModulePoll: report "no contention — keep running".
+-             * (The host scheduler admits bounded workers; this service does not preempt.) */
+-            unsigned n = ++g_spurs_pm_polls;
+-            /* The count restarts with every policy-module run, and a job
+-             * manager runs dozens of times a second, so these lines follow the
+-             * RUN/END trace: SPURS_PM_TRACE=1 (#521) -- and even with the
+-             * trace asked for they are bounded by process, not by run (#431),
+-             * which is what the exit-to-kernel line above already does. */
+-            { static SPU_THREAD_LOCAL int s_t = -1;
+-              if (s_t < 0) s_t = getenv("SPURS_PM_TRACE") ? 1 : 0;
+-              /* Racy across workers; it only bounds a log. */
+-              static volatile unsigned s_poll_logs;
+-              if (s_t && (n <= 4 || (n % 4096) == 0) && s_poll_logs++ < 64)
+-                  fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> continue\n",
+-                          n, ctx->gpr[3]._u32[0]); }
+-            ctx->gpr[3] = spu_make_preferred_u32(0);
+-            /* The kernel's selection copies the instance's first line into the
+-             * context's tempArea (LS 0x100) on every call, not only at module
+-             * entry, and jobs that ran since may have overwritten it. */
+-            { const uint32_t sp = ((uint32_t)ctx->ls[0x1C4] << 24) | ((uint32_t)ctx->ls[0x1C5] << 16) |
+-                                  ((uint32_t)ctx->ls[0x1C6] << 8) | ctx->ls[0x1C7];
+-              if (sp) memcpy(ctx->ls + 0x100, vm_base + sp, 0x80); }
+-            ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+-            return;
+-        }
+-    }
++    if (spu_policy_service(ctx)) return;
+     /* Synthetic HLE tasks have no resident taskset policy at 0xA70. Real
+      * tasksets use the SAME syscall address, so the API table alone is not
+      * evidence that this is an HLE context. LLE tasks must enter Sony's policy
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index b11cfad..94fbf4b 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -349,6 +349,9 @@ static void spu_coh_wake_watches(uint32_t line)
+ void spu_coh_unregister(spu_context* ctx)
+ {
+     if (!ctx) return;
++    /* Most jobs never issue GETLLAR, so there is nothing to unpublish. */
++    if (!__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) && !ctx->coh_live_counted)
++        return;
+     /* Under the lock-line lock, which every walker of s_coh_ctxs holds: a
+      * notifier that loaded this pointer just before removal would
+      * otherwise go on dereferencing it after the job returned and its stack
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index cb203a5..d695f3d 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -488,6 +488,12 @@ typedef struct spu_context {
+      * generation then (spu_ctx_mfc, spu_channels.c). Owner thread only. */
+     void*    mfc_seen;
+     uint64_t mfc_seen_gen;
++
++    /* Runtime SPU JIT (Plan 2): the loaded SPURS job image. jit_size == 0
++     * disables the JIT for this run; jit_fp keys its compiled block cache. */
++    uint32_t jit_base_ls;
++    uint32_t jit_size;
++    uint64_t jit_fp;
+ } spu_context;
+ 
+ /* event_status is written from more than one host thread: the SPU's own
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index db21845..7f86d88 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -11,6 +11,7 @@
+ #include "spu_helpers.h"
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
+  * into each generated spu_recomp.h — declared here to stay header-independent. */
+@@ -73,6 +74,41 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
+     }
+ }
+ 
++/* Decoded-instruction cache: job binaries execute the same small loops
++ * thousands of times, and decoding is a second jump table per instruction.
++ * Validation is the raw word plus its LS pc (branch targets and LQR are
++ * pc-relative), so a rewritten instruction misses automatically. */
++enum { SPU_DECACHE_N = 8192 };
++typedef struct {
++    uint32_t pc, insn;
++    spu_ins d;
++} spu_decache_ent;
++/* Per-thread heap cache: static TLS of this size would be reserved for every
++ * thread in the process, including the many PPU threads that never interpret
++ * SPU code. The run loop hoists the pointer so a step pays no TLS lookup. */
++static _Thread_local spu_decache_ent* s_decache;
++
++static spu_decache_ent* spu_decache_get(void) {
++    spu_decache_ent* cache = s_decache;
++    if (!cache) {
++        cache = (spu_decache_ent*)malloc(sizeof(spu_decache_ent) * SPU_DECACHE_N);
++        if (!cache) return NULL;
++        memset(cache, 0xFF, sizeof(spu_decache_ent) * SPU_DECACHE_N);
++        s_decache = cache;
++    }
++    return cache;
++}
++
++static inline __attribute__((always_inline)) void spu_decode_cached(
++        spu_decache_ent* cache, uint32_t insn, uint32_t pc, spu_ins* d) {
++    if (__builtin_expect(!cache, 0)) { spu_decode1(insn, pc, d); return; }
++    spu_decache_ent* e = &cache[(pc >> 2) & (SPU_DECACHE_N - 1)];
++    if (e->pc == pc && e->insn == insn) { *d = e->d; return; }
++    spu_decode1(insn, pc, &e->d);
++    e->pc = pc; e->insn = insn;
++    *d = e->d;
++}
++
+ /* spu_lifted_lookup() is defined by spu_fn_registry.c (the single owner of the
+  * lifted-function table + eviction). Declared in spu_interp.h. */
+ 
+@@ -85,12 +121,12 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
+ #define I   (d.imm)
+ #define PREF(r) ((r)._u32[0])
+ 
+-static int spu_step(spu_context* ctx) {
++static inline __attribute__((always_inline)) int spu_step(spu_context* ctx, spu_decache_ent* decache) {
+     uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
+     const uint8_t* p = ctx->ls;
+     uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
+                   | ((uint32_t)p[m+2] << 8) | p[m+3];
+-    spu_ins d; spu_decode1(insn, pc, &d);
++    spu_ins d; spu_decode_cached(decache, insn, pc, &d);
+     uint32_t next = (pc + 4) & 0x3FFFC;
+ 
+     switch (d.op) {
+@@ -355,8 +391,52 @@ static int spu_step(spu_context* ctx) {
+     return 0;
+ }
+ 
++int spu_interp_service_pending_event(spu_context* ctx)
++{
++    if (ctx->stop_code != 0x110 || !g_spu_pending_evt_valid) return 0;
++    spu_channel_read(&ctx->ch_out_mbox);      /* the SPU queue key */
++    ctx->rcv_evt[0] = 0;                      /* CELL_OK */
++    ctx->rcv_evt[1] = g_spu_pending_evt[0];
++    ctx->rcv_evt[2] = g_spu_pending_evt[1];
++    ctx->rcv_evt[3] = g_spu_pending_evt[2];
++    ctx->rcv_evt_n = 4; ctx->rcv_evt_i = 0;
++    g_spu_pending_evt_valid = 0;
++    ctx->status = SPU_STATUS_RUNNING;
++    return 1;
++}
++
++int spu_interp_handle_job_return(spu_context* ctx)
++{
++    if (!ctx->jit_size || (ctx->pc & 0x3FFFCu) != 0x3FF00u) return 0;
++    /* jm2's return trampoline is a zero word at 0x3FF00. An unlifted job's
++     * descriptor can legally extend over that address (up to 0x400 bytes at
++     * 0x3FC00), so do not execute it as an instruction: finish the job as
++     * `stop 0` at 0x3FF00 would have. */
++    ctx->pc = 0x3FF04u;
++    ctx->stop_code = 0;
++    ctx->status = SPU_STATUS_STOPPED_BY_STOP;
++    return 1;
++}
++
++/* An unlifted SPURS task carries the synthetic taskset syscall sentinel at
++ * LS 0x27C4. Jobs load at 0x3000 and never use it. */
++static int spu_interp_is_taskset_task(const spu_context* ctx)
++{
++    if (ctx->image_id >= 0 || ctx->jit_size) return 0;
++    return (((uint32_t)ctx->ls[0x27C4] << 24) | ((uint32_t)ctx->ls[0x27C5] << 16) |
++            ((uint32_t)ctx->ls[0x27C6] << 8) | ctx->ls[0x27C7]) == 0xA70u;
++}
++
++int spu_interp_step_once(spu_context* ctx)
++{
++    if (spu_interp_handle_job_return(ctx)) return 1;
++    return spu_step(ctx, spu_decache_get());
++}
++
+ uint32_t g_spu_interp_last_pc = 0;
+ uint64_t g_spu_interp_steps   = 0;
++int (*g_spu_policy_service_hook)(spu_context*) = NULL;
++int (*g_spu_jit_run)(spu_context*) = NULL;
+ 
+ /* Call-trace ring buffer for diagnosing SPU asserts (env SPU_CALLTRACE). */
+ #define SPU_TRACE_N 32
+@@ -460,6 +540,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+     ctx->pc = start_lsa & 0x3FFFC;
+     ctx->status = SPU_STATUS_RUNNING;
+     uint64_t steps = 0;
++    spu_decache_ent* decache = spu_decache_get();
+     /* YDKJ_SPU_TRACE=N: log the last N PCs into a ring buffer and dump them when the
+      * interp halts -- shows the path to a branch-to-0 (the cri task/policy wall). */
+     static int _tr=-1; if(_tr<0){const char*e=getenv("YDKJ_SPU_TRACE");_tr=e?atoi(e):0;}
+@@ -472,14 +553,65 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+     static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
+     static int _g1in=0;
+     uint32_t ring[64]; int rc=0, rn=0;
++    /* Plan 2: a loaded SPURS job image may have a runtime-compiled AArch64
++     * block cache. It stays inside the same spu_run_with_halt landing pad,
++     * so FPCR RZ/FZ and stop handling match the interpreter. */
++    if (g_spu_jit_run && ctx->jit_size && !ctx->policy_mode && ctx->image_id < 0 &&
++        ctx->image_id != spu_cri_image() && stop_lsa == 0 && !interp_stats_on() &&
++        _tr <= 0 && _g1 <= 0 && _cap == 0) {
++        if (g_spu_jit_run(ctx)) {
++            g_spu_interp_last_pc = ctx->pc;
++            return ctx->stop_code;
++        }
++    }
++    /* Pure unlifted jobs (image_id < 0) need none of the lifted rejoin,
++     * policy-service, or diagnostic hooks below; a single tight loop keeps
++     * per-step overhead out of the interpreter's way. */
++    if (!ctx->policy_mode && ctx->image_id < 0 && ctx->image_id != spu_cri_image() &&
++        stop_lsa == 0 && !interp_stats_on() && _tr <= 0 && _g1 <= 0 && _cap == 0 &&
++        !spu_interp_is_taskset_task(ctx)) {
++        for (;;) {
++            if (spu_interp_handle_job_return(ctx)) {
++                g_spu_interp_steps = steps;
++                g_spu_interp_last_pc = ctx->pc;
++                return ctx->stop_code;
++            }
++            steps++;
++            if (spu_step(ctx, decache)) {
++                if (spu_interp_service_pending_event(ctx)) continue;
++                g_spu_interp_steps = steps;
++                g_spu_interp_last_pc = ctx->pc;
++                return ctx->stop_code;
++            }
++        }
++    }
+     for (;;) {
++        /* SPURS policy modules branch to two reserved kernel-service LS
++         * addresses. Lifted dispatch intercepts them in spu_indirect_branch;
++         * the interpreter has to do the same before fetching an instruction
++         * from what is otherwise data/zero. */
++        if (ctx->policy_mode && g_spu_policy_service_hook && g_spu_policy_service_hook(ctx)) {
++            if (ctx->status & (SPU_STATUS_STOPPED_BY_STOP | SPU_STATUS_STOPPED_BY_HALT)) {
++                g_spu_interp_steps = steps;
++                g_spu_interp_last_pc = ctx->pc;
++                return ctx->stop_code;
++            }
++            continue;
++        }
++        if (spu_interp_handle_job_return(ctx)) {
++            g_spu_interp_steps = steps;
++            g_spu_interp_last_pc = ctx->pc;
++            return ctx->stop_code;
++        }
+         /* Match the lifted path: only synthetic HLE tasks may bypass the
+          * resident policy. Real tasksets also store 0xA70 in their API table.
+          * Preserve the legacy CRI return convention while invoking the HLE. */
+         if (ctx->pc == 0xA70u) {
+             uint32_t sc = ((uint32_t)ctx->ls[0x27C4]<<24)|((uint32_t)ctx->ls[0x27C5]<<16)
+                         | ((uint32_t)ctx->ls[0x27C6]<<8) | ctx->ls[0x27C7];
+-            if (ctx->image_id == spu_cri_image() || (ctx->policy_mode && sc == 0xA70u)) {
++            if (ctx->image_id == spu_cri_image() ||
++                (ctx->image_id < 0 && spu_interp_is_taskset_task(ctx)) ||
++                (ctx->policy_mode && sc == 0xA70u)) {
+                 extern void spu_spurs_taskset_syscall(spu_context*);
+                 int _save = ctx->image_id; ctx->image_id = 22;
+                 spu_spurs_taskset_syscall(ctx);
+@@ -527,7 +659,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+             #undef LB
+             fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
+         }
+-        if (spu_step(ctx)) {
++        if (spu_step(ctx, decache)) {
+             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
+              * the SPU queue number to its out-mailbox, stops, and lv2 replies
+              * with {CELL_OK, data1, data2, data3} in the in-mailbox -- which is
+@@ -536,17 +668,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+              * in that structure and DMA their results to address 0.
+              * Service it and keep running; with no event pending, fall through
+              * to the old behaviour so nothing waits forever. */
+-            if (ctx->stop_code == 0x110 && g_spu_pending_evt_valid) {
+-                spu_channel_read(&ctx->ch_out_mbox);      /* the SPU queue key */
+-                ctx->rcv_evt[0] = 0;                      /* CELL_OK */
+-                ctx->rcv_evt[1] = g_spu_pending_evt[0];
+-                ctx->rcv_evt[2] = g_spu_pending_evt[1];
+-                ctx->rcv_evt[3] = g_spu_pending_evt[2];
+-                ctx->rcv_evt_n = 4; ctx->rcv_evt_i = 0;
+-                g_spu_pending_evt_valid = 0;
+-                ctx->status = SPU_STATUS_RUNNING;
+-                continue;
+-            }
++            if (spu_interp_service_pending_event(ctx)) continue;
+             g_spu_interp_steps = steps;
+             if (_tr>0) { fprintf(stderr,"[spu-trace] halt stop=0x%X pc=0x%05X after %llu steps; last %d PCs:",
+                     ctx->stop_code, ctx->pc, (unsigned long long)steps, rn);
+diff --git a/runtime/spu/spu_interp.h b/runtime/spu/spu_interp.h
+index 801245d..096019a 100644
+--- a/runtime/spu/spu_interp.h
++++ b/runtime/spu/spu_interp.h
+@@ -31,9 +31,39 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
+  * host-fatal decode. Handles all control flow internally. Returns the stop
+  * code (0 if none). ctx->pc holds the address that stopped execution. */
+ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa);
+-/* As spu_interp_run, but also hands back at stop_lsa (0 = no such point): the
+- * return point of the drain the caller goes back to (spu_smc_microstep). */
+-uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
++/* As spu_interp_run, but also hands back at stop_lsa (0 = no such point): the
++ * return point of the drain the caller goes back to (spu_smc_microstep). */
++uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
++
++/* Execute one instruction in the interpreter (the JIT's unsupported-opcode
++ * fallback). Returns 1 when the instruction stopped/halted the SPU. */
++int spu_interp_step_once(spu_context* ctx);
++
++/* Service a pending SYS_SPU_THREAD_STOP_RECEIVE_EVENT stop (0x110) if one is
++ * queued. Returns 1 when the SPU was resumed with the event payload. */
++int spu_interp_service_pending_event(spu_context* ctx);
++
++/* Complete an unlifted SPURS job at SPU_JOB_RETURN_LS (0x3FF00). */
++int spu_interp_handle_job_return(spu_context* ctx);
++
++/* Optional runtime SPU JIT entry, installed by the port. Returns 1 when it
++ * ran the context to a stop/halt, 0 to fall back to the interpreter. */
++extern int (*g_spu_jit_run)(spu_context*);
++
++/* Run the interpreter as a spu_run_with_halt() entry target. The caller sets
++ * ctx->pc to the entry LSA; this keeps the interpreter inside the same halt
++ * landing pad lifted code uses, so stop/halt and external stop requests leave
++ * cleanly. */
++static inline void spu_interp_run_entry(spu_context* ctx)
++{
++    spu_interp_run(ctx, ctx->pc);
++}
++
++/* SPURS policy-module kernel services (spu_channels.c): returns nonzero when
++ * ctx->pc was a policy service address and the interpreter/indirect dispatch
++ * must rerun at the updated pc (or stop). The hook is installed by
++ * spu_run_with_halt() so standalone interpreter tests need no channel unit. */
++extern int (*g_spu_policy_service_hook)(spu_context*);
+ 
+ /* The single dispatch point every computed branch routes through. If `target`
+  * is a registered lifted entry, runs it; otherwise interprets from `target`.
+diff --git a/runtime/spu/spu_lifted_job.h b/runtime/spu/spu_lifted_job.h
+index 64904ae..42c7801 100644
+--- a/runtime/spu/spu_lifted_job.h
++++ b/runtime/spu/spu_lifted_job.h
+@@ -84,7 +84,9 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
+     } else {
+         ctx.gpr[3]._u32[0] = args_ea;
+     }
+-    spu_interp_run(&ctx, entry_pc);
++    ctx.pc = entry_pc & SPU_LS_MASK;
++    { extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
++      spu_run_with_halt(spu_interp_run_entry, &ctx); }
+     /* Completion signal, exactly ONCE per run. Real hardware raises a PPU event
+      * only from WrOutIntrMbox; the plain mailbox is PPU-polled. But a sim SPU
+      * that finishes by writing only the PLAIN mailbox (Rubber Ducky's
+@@ -167,6 +169,7 @@ int g_spu_job_ls_discard;
+ 
+ static inline int32_t spu_run_lifted_job_on(spu_context* ctx,
+                                             spu_lifted_entry_fn entry,
++                                            uint32_t entry_pc,
+                                             uint8_t* local_store,
+                                             uint32_t args_ea,
+                                             int image_id,
+@@ -174,7 +177,11 @@ static inline int32_t spu_run_lifted_job_on(spu_context* ctx,
+                                             const uint32_t* r3_override,
+                                             const spu_run_opts* opts)
+ {
+-    if (!entry) return -1;
++    /* entry == NULL runs the job image through the SPU interpreter from
++     * entry_pc, using the same context/LS/register setup and options as lifted
++     * code. This is the runtime-only path when the build ships no lifted SPU
++     * image table. */
++    if (!ctx) return -1;
+     /* The context's own local store may be the job's: the caller loaded the
+      * program straight into it, and nothing is copied in or out. */
+     const int in_place = local_store == ctx->ls_store;
+@@ -334,7 +341,13 @@ static inline int32_t spu_run_lifted_job_on(spu_context* ctx,
+     }
+     int _halted = 0;
+     { extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+-      _halted = spu_run_with_halt(entry, ctx); }               /* run with halt pad   */
++      if (entry) {
++          _halted = spu_run_with_halt(entry, ctx);
++      } else {
++          ctx->pc = entry_pc & SPU_LS_MASK;
++          _halted = spu_run_with_halt(spu_interp_run_entry, ctx);
++      }
++    }                                                          /* run with halt pad   */
+     /* Raw-worker run summary (env SPU_WORKER_TRACE). A worker that produces no
+      * outbound word leaves the PPU blocked in sys_event_queue_receive forever,
+      * and the difference between "parked at its idle poll" and "fell over after
+@@ -386,7 +399,22 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+ {
+     if (!entry) return -1;
+     spu_context ctx;
+-    return spu_run_lifted_job_on(&ctx, entry, local_store, args_ea, image_id, spurs_task_abi, r3_override, opts);
++    return spu_run_lifted_job_on(&ctx, entry, 0, local_store, args_ea, image_id, spurs_task_abi, r3_override, opts);
++}
++
++/* Run an unlifted SPU image through the interpreter on a context of its own,
++ * with the same context/LS/SPURS ABI setup as spu_run_lifted_job_abi(). */
++static inline int32_t spu_run_interp_job_abi(uint32_t entry_pc,
++                                             uint8_t* local_store,
++                                             uint32_t args_ea,
++                                             int image_id,
++                                             int spurs_task_abi,
++                                             const uint32_t* r3_override,
++                                             const spu_run_opts* opts)
++{
++    spu_context ctx;
++    return spu_run_lifted_job_on(&ctx, NULL, entry_pc, local_store, args_ea,
++                                 image_id, spurs_task_abi, r3_override, opts);
+ }
+ 
+ static inline int32_t spu_run_lifted_job_img(spu_lifted_entry_fn entry,
+diff --git a/runtime/spu/spu_raw.c b/runtime/spu/spu_raw.c
+index be77bfd..880f34d 100644
+--- a/runtime/spu/spu_raw.c
++++ b/runtime/spu/spu_raw.c
+@@ -17,13 +17,12 @@
+  * PROBLEM STATE (local store stays on the plain memory fast path -- it is the bulk
+  * of the traffic and needs no side effects).
+  *
+- * Which lifted image runs: the guest imports its SPU ELF with
+- * _sys_spu_image_import before starting the SPU, so spu_raw_note_image()
+- * fingerprints that ELF the same way the offline extractor does (FNV-1a-64 over
+- * the exact file bytes) and looks it up in the shared workload registry. The port
+- * registers its lifted entries there as usual -- see a title's src/spu_images.c.
+- * That keeps raw SPUs on exactly the same registration mechanism as SPURS jobs
+- * instead of inventing a second one.
++ * Which image runs: the guest imports its SPU ELF with _sys_spu_image_import
++ * before starting the SPU, so spu_raw_note_image() fingerprints that ELF the
++ * same way the offline extractor does (FNV-1a-64 over the exact file bytes) and
++ * looks it up in the shared workload registry. A registered lifted entry runs
++ * directly; otherwise the runtime SPU interpreter executes the imported or
++ * proxy-streamed program.
+  */
+ 
+ #include "spu_raw.h"
+@@ -83,6 +82,8 @@ typedef struct raw_spu {
+     uint32_t     base;          /* guest EA of the 1 MB window */
+     spu_context* ctx;
+     spu_lifted_entry_fn entry;  /* lifted code for the image loaded into this SPU */
++    uint32_t     entry_pc;      /* interpreter entry LSA when entry is NULL */
++    int          have_program;  /* imported or proxy-loaded image available */
+     uint32_t     intrtag;
+     uint32_t     int_mask;
+     uint32_t     int_stat;
+@@ -195,9 +196,14 @@ static void raw_out_mbox_hook(uint32_t group, uint32_t spu_id, int is_intr, uint
+ static spu_lifted_entry_fn s_pending_entry;
+ static int                 s_pending_image_id;
+ static uint32_t            s_pending_elf_entry;
++static int                 s_pending_have_image;
+ 
+ void spu_raw_note_image(uint32_t src_ea, uint32_t entry)
+ {
++    s_pending_entry = NULL;
++    s_pending_image_id = 0;
++    s_pending_elf_entry = 0;
++    s_pending_have_image = 0;
+     if (!vm_base) return;
+     const uint8_t* e = vm_base + src_ea;
+     uint32_t shoff = ((uint32_t)e[0x20] << 24) | ((uint32_t)e[0x21] << 16) |
+@@ -217,13 +223,14 @@ void spu_raw_note_image(uint32_t src_ea, uint32_t entry)
+     int image_id = 0;
+     spu_lifted_entry_fn fn = spu_workload_find_img(fp, &image_id);
+     s_pending_entry     = fn;
+-    s_pending_image_id  = image_id;
++    s_pending_image_id  = fn ? image_id : -1;
+     s_pending_elf_entry = entry;
++    s_pending_have_image = 1;
+ 
+     fprintf(stderr, "[spu-raw] image_import src=0x%08X len=%u entry=0x%05X "
+                     "fp=0x%016llX -> %s\n",
+             src_ea, len, entry, (unsigned long long)fp,
+-            fn ? "lifted entry registered" : "NO LIFTED IMAGE (SPU will not run)");
++            fn ? "lifted entry registered" : "no lifted image -- runtime interpreter");
+     fflush(stderr);
+ }
+ 
+@@ -257,7 +264,9 @@ static void raw_spu_run(raw_spu* s)
+     c->status = SPU_STATUS_RUNNING;
+     publish(s);
+ 
+-    int halted = spu_run_with_halt(s->entry, c);
++    int halted = s->entry
++        ? spu_run_with_halt(s->entry, c)
++        : spu_run_with_halt(spu_interp_run_entry, c);
+ 
+     /* Stopped from outside (SPU_RunCntl = 0, see raw_spu_stop): no stop
+      * code, no stop-and-signal interrupt -- just a stopped SPU. */
+@@ -347,7 +356,10 @@ static void raw_spu_start(raw_spu* s)
+     spu_lifted_entry_fn entry = s_pending_entry;
+     int image_id = s_pending_image_id;
+     uint32_t elf_entry = s_pending_elf_entry;
++    const int have_image = s_pending_have_image;
+     s_pending_entry = NULL;
++    s_pending_elf_entry = 0;
++    s_pending_have_image = 0;
+     const int loaded = s->get_runs > 0;   /* a program was streamed in */
+     /* No image was imported: the PPU streamed the program in by proxy DMA.
+      * Ports register each image's executable segment too (build_spu_workloads
+@@ -370,7 +382,7 @@ static void raw_spu_start(raw_spu* s)
+         fprintf(stderr, "[spu-raw] spu%u proxy-loaded LS 0x%05X..0x%05X fp=0x%016llX npc=0x%05X -> %s%s\n",
+                 n, s->get_lo[r], s->get_hi[r], (unsigned long long)fp,
+                 be32_load(s->base + SPU_RAW_NPC) & ~3u,
+-                entry ? "lifted entry registered" : "no match", how);
++                entry ? "lifted entry registered" : "no match -- runtime interpreter", how);
+         /* SPU_RAW_DUMP_DIR=<dir>: write an unmatched run out as
+          * rawspu_<fp>_<lo>.bin -- the bytes exactly as they sit in local store
+          * at <lo>, which is the base to lift them at. */
+@@ -394,10 +406,9 @@ static void raw_spu_start(raw_spu* s)
+         entry = s->entry;
+         image_id = s->ctx->image_id;
+     }
+-    if (!entry) {
+-        fprintf(stderr, "[spu-raw] spu%u run requested but no lifted image is "
+-                        "registered -- the SPU cannot run. Lift the image and "
+-                        "register it (see a port's src/spu_images.c).\n", n);
++    if (!entry && !have_image && !loaded && !elf_entry && !s->have_program) {
++        fprintf(stderr, "[spu-raw] spu%u run requested with no image loaded -- "
++                        "the SPU cannot run\n", n);
+         fflush(stderr);
+         return;
+     }
+@@ -417,12 +428,15 @@ static void raw_spu_start(raw_spu* s)
+     /* THE point of this whole file: local store is the guest window, not a copy.
+      * The PPU keeps writing command buffers into it while the SPU runs. */
+     s->ctx->ls       = vm_base + s->base;
+-    s->ctx->image_id = image_id;
++    s->ctx->image_id = entry ? image_id : -1;
+     s->entry         = entry;
+     s->ctx->gpr[1]._u32[0] = SPU_LS_SIZE - 0x10;      /* SPU ABI stack top */
+ 
+     uint32_t npc = be32_load(s->base + SPU_RAW_NPC) & ~3u;
+-    s->ctx->pc = npc ? npc : elf_entry;
++    uint32_t start_pc = npc ? npc : (elf_entry ? elf_entry : s->entry_pc);
++    s->ctx->pc = start_pc;
++    s->entry_pc = start_pc;
++    s->have_program = 1;
+ 
+     g_spu_force_ch_block = 1;   /* an empty RdInMbox must park, not fabricate 0 */
+ 
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index c0764d5..24be796 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -1,9 +1,9 @@
+ /* spu_workload.c — SPU workload / task dispatch registry (see spu_workload.h).
+  *
+  * Maps a registered SPU image (by FNV-1a-64 content fingerprint) to its
+- * pre-lifted native entry, loads the image into a 256 KB local store, and runs
+- * it with the SPURS task ABI. cellSpurs's AddWorkload/CreateTask call
+- * spu_workload_dispatch(); the registry is populated by the title's lifted set.
++ * pre-lifted native entry when one is available, loads the image into a 256 KB
++ * local store, and runs it with the SPURS task ABI. Images without a lifted
++ * entry run through the runtime SPU interpreter.
+  */
+ /* pthread_getattr_np (the stack bounds, below) is a GNU extension that glibc
+  * declares only under _GNU_SOURCE; the CMake build passes it, the standalone
+@@ -38,8 +38,28 @@
+ #endif
+ #include "ps3emu/thread_name.h"
+ 
+-static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+-                                     uint32_t owner_ea);   /* below */
++static void spu_workload_report_invalid(const char* path, uint64_t fp,
++                                        uint32_t size, uint32_t owner_ea)
++{
++    static uint64_t seen[64];
++    static unsigned nseen;
++    static volatile LONG lock;
++    int first = 1;
++    while (InterlockedExchange(&lock, 1)) Sleep(0);
++    for (unsigned k = 0; k < nseen; k++) if (seen[k] == fp) { first = 0; break; }
++    if (first && nseen < 64) seen[nseen++] = fp;
++    InterlockedExchange(&lock, 0);
++    const char* fatal = ps3_env_once("SPU_MISS_FATAL");
++    const int abort_on_invalid = fatal && *fatal == '1';
++    if (!first && !abort_on_invalid) return;
++    fprintf(stderr,
++        "[spu_workload] ERROR: %s dispatch of an invalid SPU image "
++        "(fp=0x%016llX size=%u owner=0x%08X) -- the program is DROPPED and will "
++        "never run; anything waiting on it stalls. Reported once per program; "
++        "SPU_MISS_FATAL=1 aborts.\n", path, (unsigned long long)fp, size, owner_ea);
++    fflush(stderr);
++    if (abort_on_invalid) abort();
++}
+ 
+ #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW (after windows.h) */
+ 
+@@ -122,7 +142,7 @@ static uint64_t spu_wl_now_ns(void)
+     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+ }
+ #endif
+-static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, uint32_t n)
++uint64_t spu_workload_fingerprint_cached(const uint8_t* image, uint32_t n)
+ {
+     typedef struct { const uint8_t* image; uint32_t size; uint64_t fp;
+                      uint64_t sample[32]; } fp_cache_ent;
+@@ -411,67 +431,39 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
+     int image_id = 0;
+     for (unsigned i = 0; i < s_registry_count; i++)
+         if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+-    if (!fn) {
+-        fprintf(stderr,
+-            "[spu_workload] dispatch MISS fp=0x%016llX size=%u "
+-            "(no lifted SPU binary registered for this image)\n",
+-            (unsigned long long)fp, image_size);
+-        spu_workload_report_miss("sync", fp, image_size, args_ea);
+-        return 0;
+-    }
+-
+-    /* Load the SPU ELF into a fresh local store, then run the lifted entry with
+-     * the task arg in r3. 256 KB is heap-allocated (too large for the stack,
+-     * and spu_run_lifted_job already builds a full spu_context on its stack). */
++    /* Load the SPU ELF into a fresh local store, then run either the
++     * registered lifted entry or the interpreter with the task arg in r3.
++     * 256 KB is heap-allocated (too large for the stack, and the runner builds
++     * a full spu_context on its stack). */
+     uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+     if (!ls) return 0;
+ 
+     uint32_t entry = 0;
+     if (!spu_elf_load_to_ls(image, image_size, ls, &entry)) {
+         fprintf(stderr, "[spu_workload] dispatch fp=0x%016llX: not a valid SPU ELF\n", (unsigned long long)fp);
++        spu_workload_report_invalid("sync", fp, image_size, args_ea);
+         free(ls);
+         return 0;
+     }
+ 
+-    fprintf(stderr,
+-        "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
+-        (unsigned long long)fp, entry, args_ea, image_id);
+-
+-    spu_run_lifted_job_img(fn, ls, args_ea, image_id);
++    if (fn) {
++        fprintf(stderr,
++            "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
++            (unsigned long long)fp, entry, args_ea, image_id);
++        spu_run_lifted_job_img(fn, ls, args_ea, image_id);
++    } else {
++        static int logged;
++        if (!logged++)
++            fprintf(stderr,
++                "[spu_workload] dispatch fp=0x%016llX size=%u: no lifted image -- running in SPU interpreter\n",
++                (unsigned long long)fp, image_size);
++        spu_run_interp_job_abi(entry, ls, args_ea, -1, 0, NULL, NULL);
++    }
+ 
+     free(ls);
+     return 1;
+ }
+ 
+-/* A dispatch MISS drops the program: the task, workload or job never runs,
+- * and whatever waits on it (a taskset barrier, an atomic another task spins
+- * on) waits forever with nothing pointing back here. Say so once per
+- * program as an error naming what was dropped; SPU_MISS_FATAL=1 stops the
+- * process instead, for runs that must not continue past unsupported work. */
+-static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+-                                     uint32_t owner_ea)
+-{
+-    static uint64_t seen[64];
+-    static unsigned nseen;
+-    static volatile LONG lock;
+-    int first = 1;
+-    while (InterlockedExchange(&lock, 1)) Sleep(0);
+-    for (unsigned k = 0; k < nseen; k++) if (seen[k] == fp) { first = 0; break; }
+-    if (first && nseen < 64) seen[nseen++] = fp;
+-    InterlockedExchange(&lock, 0);
+-    const char* fatal = ps3_env_once("SPU_MISS_FATAL");
+-    const int abort_on_miss = fatal && *fatal == '1';
+-    if (!first && !abort_on_miss) return;
+-    fprintf(stderr,
+-        "[spu_workload] ERROR: %s dispatch of an SPU program with no lifted image "
+-        "(fp=0x%016llX size=%u owner=0x%08X) -- the program is DROPPED and will "
+-        "never run; anything waiting on it stalls. Lift and register this image "
+-        "(build_spu_workloads --input). Reported once per program; SPU_MISS_FATAL=1 aborts.\n",
+-        path, (unsigned long long)fp, size, owner_ea);
+-    fflush(stderr);
+-    if (abort_on_miss) abort();
+-}
+-
+ /* Async dispatch: run the SPU job on its OWN host thread so the PPU caller is
+  * not blocked. SPURS service/worker tasks are persistent — they loop waiting on
+  * PPU-side signals (DMA, event flags, event queues), so running them inline (as
+@@ -675,6 +667,7 @@ typedef struct {
+                             * DMA-polled a NULL control EA for the whole run. */
+     uint8_t* ls;           /* persistent LS (NULL until first task loads it) */
+     int      loaded;       /* image loaded into ls */
++    uint32_t entry;        /* ELF entry LSA for interpreter re-dispatch */
+ #ifdef _WIN32
+     SRWLOCK  lock;         /* serializes re-dispatches of this ONE task */
+ #else
+@@ -1095,9 +1088,9 @@ static void spu_async_run(spu_async_job* j)
+         /* Load the image only on a taskset's FIRST task (or every dispatch when
+          * not persisting) -- reusing preserves the prior task's LS state. */
+         int loaded = (ts_slot && ts_slot->loaded)
+-                   ? 1
++                   ? (entry = ts_slot->entry, 1)
+                    : (did_load = 1, spu_elf_load_to_ls(j->image, j->image_size, ls, &entry));
+-        if (ts_slot && did_load && loaded) ts_slot->loaded = 1;
++        if (ts_slot && did_load && loaded) { ts_slot->loaded = 1; ts_slot->entry = entry; }
+         const uint64_t t_loaded = j->t_submit ? spu_wl_now_ns() : 0;
+         if (!loaded)
+             fprintf(stderr, "[spu_workload] async image=%d ELF LOAD FAILED\n",
+@@ -1361,11 +1354,17 @@ static void spu_async_run(spu_async_job* j)
+             /* The local store is not read after this run (no persistent slot,
+              * no dump, not the cri task's resume loop): skip copying it out. */
+             g_spu_job_ls_discard = !ts_slot && j->image_id != spu_cri_image() && !getenv("SPU_LS_DUMP");
+-            int32_t rc = t_spu_ctx && ls == t_spu_ctx->ls_store && j->image_id != spu_cri_image()
+-                       ? spu_run_lifted_job_on(t_spu_ctx, j->fn, ls, j->args_ea, j->image_id,
+-                                               1, j->have_r3 ? j->r3 : 0, 0)
+-                       : spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
+-                                                1, j->have_r3 ? j->r3 : 0, 0);
++            int32_t rc;
++            if (t_spu_ctx && ls == t_spu_ctx->ls_store && j->image_id != spu_cri_image()) {
++                rc = spu_run_lifted_job_on(t_spu_ctx, j->fn, entry, ls, j->args_ea, j->image_id,
++                                           1, j->have_r3 ? j->r3 : 0, 0);
++            } else if (j->fn) {
++                rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
++                                            1, j->have_r3 ? j->r3 : 0, 0);
++            } else {
++                rc = spu_run_interp_job_abi(entry, ls, j->args_ea, j->image_id,
++                                            1, j->have_r3 ? j->r3 : 0, 0);
++            }
+             g_spu_job_ls_discard = 0;
+             if (j->t_submit) {
+                 t_ran = spu_wl_now_ns();
+@@ -1868,8 +1867,16 @@ static int spu_task_pool_submit(spu_async_job* j)
+     return !queued;
+ }
+ 
+-int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+-                              uint32_t job_ea, uint32_t job_desc_size)
++/* Live SPURS job counters for the port's hang watchdog. Dispatch can run on
++ * several guest threads at once; the last-job fields are diagnostic only. */
++volatile LONG     g_spurs_job_inflight = 0;
++volatile LONG     g_spurs_job_total = 0;
++volatile uint32_t g_spurs_job_last_ea = 0;
++volatile LONG     g_spurs_job_last_image = -1;
++
++static int spu_workload_dispatch_job_impl(const uint8_t* image, uint32_t image_size,
++                                          uint32_t job_ea, const uint8_t* desc,
++                                          uint32_t desc_buf_size, uint32_t job_desc_size)
+ {
+     if (!image || image_size == 0) return 0;
+ 
+@@ -1879,14 +1886,10 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+     for (unsigned i = 0; i < s_registry_count; i++)
+         if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+     if (!fn) {
+-        /* Capped: an unlifted job a title dispatches every frame (Tornado
+-         * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
+-         * and the logging itself distorts guest timing. */
+-        { static unsigned long long miss_n = 0;
+-          if (++miss_n <= 32 || miss_n % 100000 == 0)
+-            fprintf(stderr, "[spurs-job] dispatch MISS fp=0x%016llX size=%u job=0x%08X (#%llu)\n",
+-                    (unsigned long long)fp, image_size, job_ea, miss_n); }
+-        spu_workload_report_miss("SPURS job", fp, image_size, job_ea);
++        { static int no_lift_logged;
++          if (!no_lift_logged++)
++            fprintf(stderr, "[spurs-job] fp=0x%016llX size=%u has no lifted image -- running in SPU interpreter\n",
++                    (unsigned long long)fp, image_size); }
+         /* SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be
+          * lifted and registered. SPURS job binaries are raw code+data blobs
+          * the title loads from its own data files -- unlike sys_spu_image
+@@ -1911,7 +1914,18 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                   }
+               }
+           } }
+-        return 0;
++        /* Not lifted: run it in the SPU interpreter instead of dropping it.
++         * The job queue waits for every job it dispatches, so a miss is a
++         * permanent stall; Dragon's Crown's CRI ADX2 jobs are raw blobs in the
++         * EBOOT that the ELF extractor cannot see. */
++        g_spurs_job_last_ea = job_ea;
++        g_spurs_job_last_image = -1;
++        InterlockedIncrement(&g_spurs_job_total);
++        InterlockedIncrement(&g_spurs_job_inflight);
++        int miss_rc = spu_run_spurs_job_desc(NULL, 0, desc, desc_buf_size,
++                                             job_ea, job_desc_size);
++        InterlockedDecrement(&g_spurs_job_inflight);
++        return miss_rc == 0 ? 1 : 0;
+     }
+     /* Two lines plus two explicit flushes PER JOB. A title running its audio
+      * chain does ~1500 jobs/s, so this alone was ~6k writes/s through one FILE
+@@ -1928,13 +1942,22 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+      * 5 s, per thread. The answer to "is the render thread slow because of
+      * how many jobs it runs or how long each one takes". */
+     static int s_stats = -1;
+-    if (s_stats < 0) s_stats = getenv("SPURS_JOB_STATS") ? 1 : 0;
++    if (s_stats < 0) {
++        const char* e = getenv("SPURS_JOB_STATS");
++        s_stats = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
+     /* SPU_JOBPROF=<secs>: host time spent per job image, printed every <secs>.
+      * Jobs run synchronously on the pushing thread, so this is frame time. */
+     static int s_prof = -1;
+     if (s_prof < 0) { const char* e = getenv("SPU_JOBPROF"); s_prof = e ? atoi(e) : 0; }
++    g_spurs_job_last_ea = job_ea;
++    g_spurs_job_last_image = image_id;
++    InterlockedIncrement(&g_spurs_job_total);
++    InterlockedIncrement(&g_spurs_job_inflight);
+     uint64_t t0 = (s_stats || s_prof) ? spu_wl_now_ns() : 0;
+-    int rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
++    int rc = spu_run_spurs_job_desc(fn, image_id, desc, desc_buf_size,
++                                    job_ea, job_desc_size);
++    InterlockedDecrement(&g_spurs_job_inflight);
+     if (s_stats || s_prof) {
+         uint64_t t1 = spu_wl_now_ns();
+         if (s_stats) {
+@@ -1949,7 +1972,9 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+             }
+         }
+         if (s_prof) {
+-            static double acc[64], last; static unsigned cnt[64];
++            static SPU_WL_TLS double acc[64];
++            static SPU_WL_TLS double last;
++            static SPU_WL_TLS unsigned cnt[64];
+             double now = t1 * 1e-9;
+             unsigned k = (unsigned)image_id & 63;
+             acc[k] += (t1 - t0) * 1e-9; cnt[k]++;
+@@ -1970,6 +1995,23 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+     return 1;
+ }
+ 
++int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
++                              uint32_t job_ea, uint32_t job_desc_size)
++{
++    if (!vm_base || !job_ea) return 0;
++    return spu_workload_dispatch_job_impl(image, image_size, job_ea,
++                                          vm_base + job_ea, 0xFFFFFFFFu,
++                                          job_desc_size);
++}
++
++int spu_workload_dispatch_job_desc(const uint8_t* image, uint32_t image_size,
++                                   const uint8_t* desc, uint32_t desc_buf_size,
++                                   uint32_t job_ea, uint32_t job_desc_size)
++{
++    return spu_workload_dispatch_job_impl(image, image_size, job_ea, desc,
++                                          desc_buf_size, job_desc_size);
++}
++
+ /* ---- SPURS task signal channel (real WAIT_SIGNAL semantics) --------------
+  *
+  * Mirrors the kernel/RPCS3 contract (spursTasksetProcessSyscall):
+@@ -2465,6 +2507,10 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
+      * CreateTask was most of its cost -- Drakengard 3's PhysX creates 20-30
+      * tasks a frame. */
+     uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
++    if (!spu_elf_image_size(image, image_size)) {
++        spu_workload_report_invalid("async task", fp, image_size, args_ea);
++        return 0;
++    }
+     spu_lifted_entry_fn fn = NULL;
+     int image_id = 0;
+     for (unsigned i = 0; i < s_registry_count; i++)
+@@ -2491,10 +2537,12 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
+                       fprintf(stderr, "[spu_workload] wrote %s\n", _path); }
+               }
+           } }
+-        fprintf(stderr, "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
+-                (unsigned long long)fp, image_size);
+-        spu_workload_report_miss("async task", fp, image_size, args_ea);
+-        return 0;
++        { static int logged;
++          if (!logged++)
++              fprintf(stderr,
++                  "[spu_workload] async dispatch fp=0x%016llX size=%u: no lifted image -- running in SPU interpreter\n",
++                  (unsigned long long)fp, image_size); }
++        image_id = -1;
+     }
+ 
+     spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
+diff --git a/runtime/spu/spu_workload.h b/runtime/spu/spu_workload.h
+index e5a43fa..451a47b 100644
+--- a/runtime/spu/spu_workload.h
++++ b/runtime/spu/spu_workload.h
+@@ -3,11 +3,11 @@
+  * The bridge cellSpurs needs: when a title registers a SPURS workload
+  * (cellSpursAddWorkload, a "policy module" SPU binary) or a SPURS task
+  * (cellSpursCreateTask, a task ELF), the runtime must actually RUN that SPU
+- * program. We do not interpret SPU ELFs at runtime — we statically lift each
+- * title's SPU binaries ahead of time (spu_lifter -> a native entry fn). This
+- * layer maps a registered SPU image, by content FINGERPRINT, to its pre-lifted
+- * native entry, loads the image into a fresh 256 KB local store, and runs it
+- * with the SPURS task ABI (job/task arg EA in r3) via the lifted-job adapter.
++ * program. A lifted native entry is used when one is registered; otherwise the
++ * runtime SPU interpreter executes the image. This layer maps a registered SPU
++ * image, by content fingerprint, to its lifted entry if present, loads the
++ * image into a fresh 256 KB local store, and runs it with the SPURS task ABI
++ * (job/task arg EA in r3).
+  *
+  * Flow:
+  *   1) At init, the title's generated registration code calls
+@@ -38,6 +38,8 @@ typedef void (*spu_lifted_entry_fn)(spu_context*);
+  * offline extractor computes the same value so registrations and the images a
+  * title passes to cellSpurs line up. */
+ uint64_t spu_workload_fingerprint(const void* data, size_t n);
++/* Per-thread cached form used on the job dispatch hot path. */
++uint64_t spu_workload_fingerprint_cached(const uint8_t* image, uint32_t n);
+ 
+ /* Register one lifted SPU binary under its image fingerprint. `name` is borrowed
+  * (kept by pointer for logging — pass a string literal / static). Idempotent on
+@@ -114,6 +116,13 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+                       uint32_t job_ea, uint32_t job_desc_size);
+ 
++/* As spu_run_spurs_job, but the job descriptor bytes come from `desc`
++ * (snapshot owned by the caller) rather than guest memory at `job_ea`.
++ * `job_ea` is kept as the descriptor's guest identity / diagnostic EA. */
++int spu_run_spurs_job_desc(spu_lifted_entry_fn entry, int image_id,
++                           const uint8_t* desc, uint32_t desc_buf_size,
++                           uint32_t job_ea, uint32_t job_desc_size);
++
+ /* Fingerprint `image`, look up its lifted entry, and run it as a SPURS jobchain
+  * job via spu_run_spurs_job. Runs SYNCHRONOUSLY on the caller's thread: a job
+  * is not persistent (it runs to completion and returns to the manager), and a
+@@ -123,6 +132,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                               uint32_t job_ea, uint32_t job_desc_size);
+ 
++/* As spu_workload_dispatch_job, using a caller-owned descriptor snapshot. */
++int spu_workload_dispatch_job_desc(const uint8_t* image, uint32_t image_size,
++                                   const uint8_t* desc, uint32_t desc_buf_size,
++                                   uint32_t job_ea, uint32_t job_desc_size);
++
+ /* Load a 32-bit big-endian SPU ELF image into a 256 KB local store: each PT_LOAD
+  * segment is copied to its p_vaddr (BSS zero-filled). Returns 1 on success and
+  * writes the entry vaddr (e_entry, which may legitimately be 0) to *entry_out;
+diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
+index 31307aa..a14d514 100644
+--- a/runtime/spu/spurs_job.c
++++ b/runtime/spu/spurs_job.c
+@@ -38,6 +38,7 @@
+ #include "spu_coherency.h"
+ #include "spu_workload.h"
+ #include "spu_context.h"
++#include "spu_interp.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -61,14 +62,20 @@ static uint32_t g32(uint32_t ea)
+     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+ }
+-static uint16_t g16(uint32_t ea)
++static uint16_t b16(const uint8_t* p, uint32_t n, uint32_t o)
+ {
+-    const uint8_t* p = vm_base + ea;
+-    return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
++    if (o + 2u > n) return 0;
++    return (uint16_t)(((uint32_t)p[o] << 8) | (uint32_t)p[o + 1]);
++}
++static uint32_t b32(const uint8_t* p, uint32_t n, uint32_t o)
++{
++    if (o + 4u > n) return 0;
++    return ((uint32_t)p[o] << 24) | ((uint32_t)p[o + 1] << 16) |
++           ((uint32_t)p[o + 2] << 8) | (uint32_t)p[o + 3];
+ }
+-static uint64_t g64(uint32_t ea)
++static uint64_t b64(const uint8_t* p, uint32_t n, uint32_t o)
+ {
+-    return ((uint64_t)g32(ea) << 32) | (uint64_t)g32(ea + 4);
++    return ((uint64_t)b32(p, n, o) << 32) | (uint64_t)b32(p, n, o + 4u);
+ }
+ 
+ /* ---- local-store writes (big-endian) ----------------------------------- */
+@@ -170,6 +177,12 @@ void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
+  * that overhead alone held it at 4 fps. */
+ static SPURS_JOB_TLS spu_context* s_jctx;
+ 
++/* The last job currently inside spu_run_spurs_job(), for the port's watchdog.
++ * Jobs are normally eliminated in microseconds; one that is still here when
++ * the watchdog asks is the reason the guest stopped. */
++static spu_context* volatile s_active_ctx;
++static uint64_t volatile     s_active_since_ns;
++
+ /* spu_context_init minus the local-store memset: every field before ls_store
+  * and every field after it. jm2 runs jobs in a dirty local store anyway; the
+  * caller zeroes what is past the binary to keep the state jobs saw here. */
+@@ -212,28 +225,48 @@ static uint64_t sj_now_ns(void)
+ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+                       uint32_t job_ea, uint32_t job_desc_size)
+ {
+-    if (!entry || !job_ea) return -1;
++    if (!job_ea) return -1;
++    return spu_run_spurs_job_desc(entry, image_id, vm_base + job_ea, 0xFFFFFFFFu,
++                                  job_ea, job_desc_size);
++}
++
++int spu_run_spurs_job_desc(spu_lifted_entry_fn entry, int image_id,
++                           const uint8_t* desc, uint32_t desc_buf_size,
++                           uint32_t job_ea, uint32_t job_desc_size)
++{
++    if (!desc || !job_ea) return -1;
++    const uint8_t* dp = desc;
++    const uint32_t ds = desc_buf_size;
+     /* getenv per job is a linear scan of the environment on the hot path. */
+     static int s_dd = -1, s_jd = -1;
+     if (s_dd < 0) { const char* e = getenv("SPURS_JOB_DESCDUMP"); s_dd = e ? atoi(e) : 0; }
+     if (s_jd < 0) s_jd = getenv("SPURS_JOB_DUMP") ? 1 : 0;
+ 
+     /* ---- descriptor ---------------------------------------------------- */
+-    uint32_t ea_bin   = (uint32_t)(g64(job_ea + JH_EA_BINARY) & ~1ull);
+-    uint32_t size_bin = (uint32_t)g16(job_ea + JH_SIZE_BINARY) << 4;
+-    uint32_t n_dma    = (uint32_t)g16(job_ea + JH_SIZE_DMA_LIST) / 8u;
+-    uint32_t use_io   = g32(job_ea + JH_USE_INOUT_BUFFER);
+-    uint32_t size_io  = g32(job_ea + JH_SIZE_IN_OR_INOUT);
+-    uint32_t size_out = g32(job_ea + JH_SIZE_OUT);
+-    uint32_t size_stk = (uint32_t)g16(job_ea + JH_SIZE_STACK) << 4;
+-    uint32_t size_scr = (uint32_t)g16(job_ea + JH_SIZE_SCRATCH) << 4;
+-    uint32_t n_cache  = g32(job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
++    const uint64_t ea_bin_raw = b64(dp, ds, JH_EA_BINARY);
++    const uint32_t ea_bin     = (uint32_t)(ea_bin_raw & ~1ull);
++    const uint32_t size_bin   = (uint32_t)b16(dp, ds, JH_SIZE_BINARY) << 4;
++    /* BINARY2 (jobType 4): the high word of eaBinary is zero_size / 16,
++     * not part of the 32-bit guest address. It is the job's BSS, which the
++     * dispatcher must keep free behind the image. Ignoring it puts the job
++     * stack and I/O buffers inside the job's own BSS; the CRT's BSS clear
++     * then erases the live stack and corrupts return addresses. */
++    const uint32_t job_type   = b32(dp, ds, JH_JOB_TYPE) >> 24;
++    const uint32_t bss_size   = job_type == 4 ? ((uint32_t)(ea_bin_raw >> 32) << 4) : 0;
++    uint32_t n_dma    = (uint32_t)b16(dp, ds, JH_SIZE_DMA_LIST) / 8u;
++    uint32_t use_io   = b32(dp, ds, JH_USE_INOUT_BUFFER);
++    uint32_t size_io  = b32(dp, ds, JH_SIZE_IN_OR_INOUT);
++    uint32_t size_out = b32(dp, ds, JH_SIZE_OUT);
++    uint32_t size_stk = (uint32_t)b16(dp, ds, JH_SIZE_STACK) << 4;
++    uint32_t size_scr = (uint32_t)b16(dp, ds, JH_SIZE_SCRATCH) << 4;
++    uint32_t n_cache  = b32(dp, ds, JH_SIZE_CACHE_DMA_LIST) / 8u;
+ 
+     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
+     if (!size_stk) size_stk = JOB_STACK_DEFAULT;
+-    if (!size_bin || size_bin > SPU_LS_SIZE) {
+-        fprintf(stderr, "[spurs-job] job 0x%08X: bad sizeBinary=%u -- not run\n",
+-                job_ea, size_bin);
++    if (!size_bin || size_bin > SPU_LS_SIZE ||
++        (uint64_t)size_bin + bss_size > SPU_LS_SIZE) {
++        fprintf(stderr, "[spurs-job] job 0x%08X: bad sizeBinary=%u bss=%u -- not run\n",
++                job_ea, size_bin, bss_size);
+         return -1;
+     }
+     /* SPURS_JOB_STATS=1 also keeps a histogram of job SHAPES: a title that
+@@ -241,14 +274,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * Edge geometry jobs share 0x01785E00) is told apart by the descriptor --
+      * io/out/scratch sizes, DMA-list length and the first user word. Printed
+      * with the rate line, once per 5 s per thread. */
+-    { static int s_sh = -1; if (s_sh < 0) s_sh = getenv("SPURS_JOB_STATS") ? 1 : 0;
++    { static int s_sh = -1; if (s_sh < 0) {
++          const char* e = getenv("SPURS_JOB_STATS");
++          s_sh = (e && e[0] && e[0] != '0') ? 1 : 0;
++      }
+       if (s_sh) {
+           enum { NSHAPE = 96 };
+           static struct { uint32_t io, out, scr, ndma, user; unsigned long long n; } sh[NSHAPE];
+           static int nsh = 0; static uint64_t last_print = 0;
+           static unsigned long long overflow = 0;
+           static uint32_t max_io = 0, max_out = 0, max_dma = 0, max_scr = 0;
+-          uint32_t user = g32(job_ea + JH_SIZE + n_dma * 8u + n_cache * 8u);
++          uint32_t user = b32(dp, ds, JH_SIZE + n_dma * 8u + n_cache * 8u);
+           if (size_io > max_io) max_io = size_io;  if (size_out > max_out) max_out = size_out;
+           if (n_dma > max_dma) max_dma = n_dma;    if (size_scr > max_scr) max_scr = size_scr;
+           int k = 0;
+@@ -276,14 +312,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+         s_jctx = ctx;
+     }
+     spu_context_init_regs(ctx);
+-    ctx->image_id = image_id;
++    /* Pure interpretation (entry == NULL) must never rejoin another image's
++     * lifted functions at an LS address that happens to match. */
++    ctx->image_id = entry ? image_id : -1;
+     uint8_t* ls = ctx->ls;
+ 
+-    /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
+-    memcpy(ls, vm_base + ea_bin, size_bin);
++    /* Lifted jobs load at LS 0 (PIC; delta 0 keeps lifted addresses exact).
++     * An unlifted job runs in the SPU interpreter, which needs the binary above
++     * the kernel's 0x100-0x2FF (as the old PES path did: LS 0x3000). */
++    const uint32_t bin_ls = entry ? 0u : 0x3000u;
++    memcpy(ls + bin_ls, vm_base + ea_bin, size_bin);
+ 
+     /* ---- regions, following _cellSpursCheckJob's own arithmetic --------- */
+-    uint32_t p         = ALIGN1024(size_bin);
++    uint32_t p         = bin_ls + ALIGN1024(size_bin + bss_size);
+     /* Same rule as the scratch pointer: these are REGION BASES and stay valid
+      * when the region is empty. NULL invites the job to dereference 0 -- and
+      * since the job binary loads at LS 0, reading through a null base returns
+@@ -309,15 +350,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * their alignment padding zeroed as they land. Everything else keeps the
+      * previous job's bytes, as a real local store does under jm2. Zeroing the
+      * full 256 KB was ~7 us of a 32 us job. */
+-    if (p > size_bin) memset(ls + size_bin, 0, (p > SPU_LS_SIZE ? SPU_LS_SIZE : p) - size_bin);
++    if (p > bin_ls + size_bin) {
++        const uint32_t zend = p > SPU_LS_SIZE ? SPU_LS_SIZE : p;
++        if (zend > bin_ls + size_bin) memset(ls + bin_ls + size_bin, 0, zend - (bin_ls + size_bin));
++    }
+     memset(ls + SPU_LS_SIZE - 0x440, 0, 0x440);
+ 
+     /* ---- cache-hinted read-only inputs ---------------------------------- */
+-    uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
++    uint32_t dma_base   = JH_SIZE;                   /* input list ... */
+     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
+     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
+     for (uint32_t i = 0; i < n_cache; i++) {
+-        uint64_t e   = g64(cache_base + i * 8u);
++        uint64_t e   = b64(dp, ds, cache_base + i * 8u);
+         uint32_t sz  = (uint32_t)(e >> 32);
+         uint32_t eal = (uint32_t)e;
+         if (!sz || !eal) continue;
+@@ -332,7 +376,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
+     uint32_t io_cur = io_ls, io_used = 0;
+     for (uint32_t i = 0; i < n_dma; i++) {
+-        uint64_t e   = g64(dma_base + i * 8u);
++        uint64_t e   = b64(dp, ds, dma_base + i * 8u);
+         uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
+         uint32_t eal = (uint32_t)e;
+         if (!sz || !eal) continue;
+@@ -352,7 +396,10 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     if (p > ctx_ls)
+         fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
+                         "past the context at 0x%X\n", job_ea, p, ctx_ls);
+-    memcpy(ls + desc_ls, vm_base + job_ea, dsz);
++    {
++        const uint32_t ncopy = dsz < ds ? dsz : ds;
++        if (ncopy) memcpy(ls + desc_ls, dp, ncopy);
++    }
+ 
+     ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
+     for (int i = 0; i < 4; i++)
+@@ -365,7 +412,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * it is 0 -- so the job never runs and never clears its completion
+      * counter. Hand it the free 16 bytes after the context (zeroed); the crt
+      * only stashes the pointer and clears the field again. */
+-    uint32_t jm_iface = memcmp(ls + 0x30, "JOBCRT Ver13", 12) == 0 ? ctx_ls + 0x30 : 0;
++    uint32_t jm_iface = memcmp(ls + bin_ls + 0x30, "JOBCRT Ver", 10) == 0 ? ctx_ls + 0x30 : 0;
+     /* The same crt also reads the SPURS kernel context with ABSOLUTE loads
+      * (lqa): spuNum at 0x1C8 (cellSpursGetCurrentSpuId), the trace buffer at
+      * 0x210, a trace-enable byte at 0x175. On hardware the kernel owns
+@@ -408,7 +455,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+           fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
+           for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
+               if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
+-              fprintf(stderr, " %08X", g32(job_ea + o));
++              fprintf(stderr, " %08X", b32(dp, ds, o));
+           }
+           fprintf(stderr, "\n");
+           /* SPURS_JOB_DESCDUMP=2: follow plausible guest EAs in the job user
+@@ -417,7 +464,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+            * originates in one of these blocks. */
+           if (s_dd >= 2) {
+               for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
+-                  uint32_t v = g32(job_ea + o);
++                  uint32_t v = b32(dp, ds, o);
+                   if (v < 0x10000u || v >= 0xD0000000u) continue;
+                   fprintf(stderr, "[spurs-job]   user+0x%02X -> 0x%08X:", o, v);
+                   for (uint32_t q = 0; q < 8; q++)
+@@ -435,13 +482,13 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * the user data + that command block so the bail path is attributable. */
+     uint32_t dump_cmd = 0;
+     if (s_jd) {
+-        uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
++        uint64_t ud  = b64(dp, ds, JH_SIZE);         /* desc+0x30 */
+         uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
+         fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
+                 job_ea, (unsigned long long)ud,
+-                (unsigned long long)g64(job_ea + JH_SIZE + 8),
+-                (unsigned long long)g64(job_ea + JH_SIZE + 16),
+-                (unsigned long long)g64(job_ea + JH_SIZE + 24));
++                (unsigned long long)b64(dp, ds, JH_SIZE + 8),
++                (unsigned long long)b64(dp, ds, JH_SIZE + 16),
++                (unsigned long long)b64(dp, ds, JH_SIZE + 24));
+         if (cmd && cmd < 0x50000000u) {
+             dump_cmd = cmd;
+             fprintf(stderr, "[spurs-job]   cmdblock @0x%08X:", cmd);
+@@ -501,7 +548,51 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * and trips its parameter guard, which HALTS -- ending the run. So the
+      * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
+      * noise, not a failure: the job's real work finished before the jump. */
+-    spu_run_with_halt(entry, ctx);
++    __atomic_store_n(&s_active_since_ns, sj_now_ns(), __ATOMIC_RELAXED);
++    __atomic_store_n(&s_active_ctx, ctx, __ATOMIC_RELAXED);
++    if (entry) {
++        ctx->jit_size = 0;
++        spu_run_with_halt(entry, ctx);
++    } else {
++        /* Unlifted job binary: run it in the SPU interpreter from bin_ls.
++         * Use the same halt landing pad as lifted jobs, which also applies
++         * SPU_FLOAT_RZ's FPCR mode and keeps interpreter stop/halt paths
++         * (including synthesized returns) consistent. */
++        static int _interp_logged = 0;
++        if (!_interp_logged++) {
++            fprintf(stderr, "[spurs-job] job 0x%08X has no lifted image -- running it in the SPU interpreter\n", job_ea);
++            fflush(stderr);
++        }
++        ctx->pc = bin_ls;
++        ctx->jit_base_ls = bin_ls;
++        ctx->jit_size = size_bin;
++        ctx->jit_fp = spu_workload_fingerprint_cached(vm_base + ea_bin, size_bin);
++        spu_run_with_halt(spu_interp_run_entry, ctx);
++        uint32_t stop = ctx->stop_code;
++        if (getenv("SPURS_JOB_INTERPDBG"))
++            fprintf(stderr, "[spurs-job] interp job 0x%08X stop=0x%X pc=0x%05X\n",
++                    job_ea, stop, ctx->pc & SPU_LS_MASK);
++        { enum { SEEN_MAX = 64 };
++          static struct { uint32_t ea, pc, stop; } seen[SEEN_MAX];
++          static unsigned n_seen = 0;
++          extern uint64_t g_spu_interp_steps;
++          const uint32_t pc = ctx->pc & SPU_LS_MASK;
++          unsigned k = 0;
++          for (; k < n_seen; k++)
++              if (seen[k].ea == ea_bin && seen[k].pc == pc && seen[k].stop == stop) break;
++          if (k == n_seen && n_seen < SEEN_MAX) {
++              seen[n_seen].ea = ea_bin; seen[n_seen].pc = pc; seen[n_seen].stop = stop;
++              n_seen++;
++              fprintf(stderr, "[spurs-job] interp bin 0x%08X+%u job=0x%08X ended stop=0x%X pc=0x%05X (bin at 0x%05X) status=0x%X steps=%llu\n",
++                      ea_bin, size_bin, job_ea, stop, pc, bin_ls, ctx->status,
++                      (unsigned long long)g_spu_interp_steps);
++              fflush(stderr);
++          } }
++    }
++    if (__atomic_load_n(&s_active_ctx, __ATOMIC_RELAXED) == ctx) {
++        __atomic_store_n(&s_active_ctx, (spu_context*)0, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_active_since_ns, (uint64_t)0, __ATOMIC_RELAXED);
++    }
+ 
+     /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
+      * the SPU printf service, NOT query results -- value 0x83C0 from the sound
+@@ -531,13 +622,16 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     g_spurs_job_mbox_intr = spu_channel_has_data(&ctx->ch_out_intr_mbox)
+                           ? ctx->ch_out_intr_mbox.value : 0;
+     g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
+-    /* Only a job that posted something has strings worth reading back. */
++    /* Only a job that posted something has strings worth reading back, and
++     * only a job-chain handle can ask for the retained store (Dragon's Crown
++     * uses JobQueue/Port2 jobs only, where copying 256 KB per job is pure
++     * memory traffic). */
+     s_job_ls_valid = 0;
+-    if (g_spurs_job_mbox_valid) {
++    if (g_spurs_job_ls_handle && g_spurs_job_mbox_valid) {
+         memcpy(s_job_ls, ctx->ls, SPU_LS_SIZE);   /* keep the store readable */
+         s_job_ls_valid = 1;
+     }
+-    { uint32_t _cb = g32(job_ea + 0x4C);
++    { uint32_t _cb = b32(dp, ds, 0x4C);
+       g_spurs_job_cmd = _cb ? (g32(_cb) >> 16) : 0; }
+     { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
+       static int n = 0;
+@@ -565,3 +659,47 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     spu_coh_unregister(ctx);    /* reused next job: out of the reserver set */
+     return 0;
+ }
++
++/* Watchdog hooks: age of the currently running job (-1 when none), and a
++ * compact snapshot of its SPU context plus the guest job descriptor. */
++int spurs_job_active_age_ms(void)
++{
++    spu_context* ctx = __atomic_load_n(&s_active_ctx, __ATOMIC_RELAXED);
++    const uint64_t since = __atomic_load_n(&s_active_since_ns, __ATOMIC_RELAXED);
++    if (!ctx || !since) return -1;
++    const uint64_t now = sj_now_ns();
++    const uint64_t d = now > since ? now - since : 0;
++    return (int)(d / 1000000ull);
++}
++
++void spurs_job_report_active(uint32_t job_ea)
++{
++    spu_context* ctx = __atomic_load_n(&s_active_ctx, __ATOMIC_RELAXED);
++    if (!ctx) {
++        fprintf(stderr, "[watchdog] active SPU job: none\n");
++        return;
++    }
++    fprintf(stderr,
++            "[watchdog] active SPU job: ctx=%p image=%d age=%dms pc=0x%05X status=0x%X "
++            "stop=0x%X steps=%u depth=%u\n",
++            (void*)ctx, ctx->image_id, spurs_job_active_age_ms(),
++            ctx->pc & SPU_LS_MASK, ctx->status, ctx->stop_code,
++            ctx->steps, ctx->host_depth);
++    fprintf(stderr,
++            "[watchdog]   lr=0x%08X sp=0x%08X r3=0x%08X r4=0x%08X "
++            "event=0x%08X mask=0x%08X int_en=%u tagstat=0x%08X "
++            "resv=0x%08X/%d inmbox=%u outmbox=%u\n",
++            ctx->gpr[0]._u32[0], ctx->gpr[1]._u32[0],
++            ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0],
++            ctx->event_status, ctx->event_mask, ctx->int_enable,
++            ctx->mfc_tag_status, ctx->resv_ea, ctx->resv_valid,
++            ctx->ch_in_mbox.count, ctx->ch_out_mbox.count);
++    if (job_ea && vm_base) {
++        fprintf(stderr, "[watchdog] active SPU job descriptor @0x%08X:", job_ea);
++        for (int o = 0; o < 128; o += 4) {
++            if ((o & 31) == 0) fprintf(stderr, "\n[watchdog]   +%02X:", o);
++            fprintf(stderr, " %08X", g32(job_ea + (uint32_t)o));
++        }
++        fprintf(stderr, "\n");
++    }
++}
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 8d4f4a9..3885335 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -1,4 +1,5 @@
+-/* spurs_policy.c — run a SPURS workload's policy module on a lifted SPU.
++/* spurs_policy.c — run a SPURS workload's policy module on an SPU.
++ * Uses the lifted entry when registered, otherwise the runtime interpreter.
+  *
+  * The real SPURS kernel dispatches a workload by loading its policy module
+  * (a raw SPU binary) at LS 0xA00 and entering it with the ABI of
+@@ -27,6 +28,7 @@
+ #include "../platform/win32_compat.h"
+ #include "spu_workload.h"
+ #include "spu_coherency.h"
++#include "spu_interp.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -237,7 +239,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+                           uint64_t wkl_data, uint32_t wid, uint32_t spurs_ea,
+                           uint32_t spu_num)
+ {
+-    if (!entry || !pm_host || !pm_size || pm_size > SPU_LS_SIZE - 0xA00)
++    if (!pm_host || !pm_size || pm_size > SPU_LS_SIZE - 0xA00)
+         return -1;
+ 
+     /* Reuse one context per thread: this runs per policy dispatch (thousands
+@@ -486,7 +488,9 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     unsigned batch_before = g_wws_batch_gets;
+     unsigned claim_before = g_spu_putllc_sync_hit;
+ 
+-    const int pm_halted = spu_run_with_halt(entry, ctx);
++    const int pm_halted = entry
++        ? spu_run_with_halt(entry, ctx)
++        : (ctx->pc = 0xA00, spu_run_with_halt(spu_interp_run_entry, ctx));
+     /* A lane's run should only end through exitToKernel. Anything else strands
+      * the jobs it had claimed (GH3's once-per-~10-songs freeze): say how. */
+     if (((uint32_t)ctx->pc & SPU_LS_MASK) != SPURS_PM_EXIT_TO_KERNEL_LS) {
+diff --git a/runtime/spu/tests/test_workload_main.c b/runtime/spu/tests/test_workload_main.c
+index 13834e1..3ce0ca3 100644
+--- a/runtime/spu/tests/test_workload_main.c
++++ b/runtime/spu/tests/test_workload_main.c
+@@ -5,7 +5,7 @@
+  *   - the SPU ELF -> local-store LOADER (a marker baked into the image is read
+  *     back by the SPU job, proving the LS was loaded and not just zeroed),
+  *   - the SPURS task ABI (the job's arg EA propagates into r3),
+- *   - a registry MISS for an unregistered image returns 0 (caller can fall back).
++ *   - an unregistered image runs through the runtime SPU interpreter.
+  *
+  * The SPU job (gen_test_workload.py) forwards both r3 and the LS marker to main
+  * memory via DMA PUT; we register its lifted entry under the image fingerprint,
+@@ -62,11 +62,11 @@ int main(void) {
+            fp_ok ? "OK" : "FAIL");
+     ok &= fp_ok;
+ 
+-    /* 2) MISS before registration: dispatch must report no handler. */
++    /* 2) Before registration: dispatch must use the runtime interpreter. */
+     memset(g_mem, 0, sizeof(g_mem));
+     int miss = spu_workload_dispatch(kWorkloadElf, kWorkloadElfSize, 0);
+-    int miss_ok = (miss == 0);
+-    printf("  [MISS       ] unregistered image -> dispatch=%d            %s\n",
++    int miss_ok = (miss == 1);
++    printf("  [INTERP     ] unregistered image -> dispatch=%d            %s\n",
+            miss, miss_ok ? "OK" : "FAIL");
+     ok &= miss_ok;
+ 
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index 64f17c3..f13acc5 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -1153,10 +1153,10 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
+                 }
+             }
+         }
+-        if (!fb && getenv("RD_SPU_INTERP") && t->img_ea) {
++        if (!fb && t->img_ea) {
+             /* No lifted fallback: interpret the image instead of instant-
+-             * completing. Additive + env-gated so it can't destabilize titles
+-             * that rely on a registered fallback. */
++             * completing. This is the runtime-only path for builds that ship
++             * no lifted SPU image table. */
+             fb = spu_interp_fallback;
+             user = NULL;
+         }
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index dd0f7c4..8cb4b8e 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -252,6 +252,14 @@ static void* ppu_host_thread_proc(void* param)
+      * showed as "main". */
+     { char nm[16]; snprintf(nm, sizeof nm, "%s", info->name); pthread_setname_np(pthread_self(), nm); }
+ #endif
++#if defined(__ANDROID__)
++    /* Port hook (port/android_perf.cpp): pin every guest PPU thread to the
++     * big/prime cores and include it in ADPF. A guest thread left on a little
++     * core can delay a synchronous SPURS job or the audio producer. */
++    { extern void dcps3_android_perf_register_thread(const char*) __attribute__((weak));
++      if (dcps3_android_perf_register_thread)
++          dcps3_android_perf_register_thread(info->name); }
++#endif
+ #if defined(__SWITCH__)
+     /* The guest's name for the Switch's thread report (switch_thread.c), and
+      * PPU_QOS_INTERACTIVE's threads above the others, as on the desktops:

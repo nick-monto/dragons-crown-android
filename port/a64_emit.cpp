@@ -1,0 +1,438 @@
+#include "a64_emit.h"
+
+#include <cassert>
+
+namespace {
+uint32_t reg_field(int r) { return (uint32_t)(r & 31) << 5; }
+uint32_t rm_field(int r) { return (uint32_t)(r & 31) << 16; }
+uint32_t rd_field(int r) { return (uint32_t)(r & 31); }
+}
+
+void A64Builder::movz(int rd, uint16_t imm, int shift_bits, bool is64)
+{
+    const uint32_t hw = (uint32_t)((shift_bits / 16) & 3);
+    emit((is64 ? 0xD2800000u : 0x52800000u) | (hw << 21) |
+         ((uint32_t)imm << 5) | rd_field(rd));
+}
+
+void A64Builder::movk(int rd, uint16_t imm, int shift_bits, bool is64)
+{
+    const uint32_t hw = (uint32_t)((shift_bits / 16) & 3);
+    emit((is64 ? 0xF2800000u : 0x72800000u) | (hw << 21) |
+         ((uint32_t)imm << 5) | rd_field(rd));
+}
+
+void A64Builder::movn(int rd, uint16_t imm, int shift_bits, bool is64)
+{
+    const uint32_t hw = (uint32_t)((shift_bits / 16) & 3);
+    emit((is64 ? 0x92800000u : 0x12800000u) | (hw << 21) |
+         ((uint32_t)imm << 5) | rd_field(rd));
+}
+
+void A64Builder::mov_imm64(int rd, uint64_t imm)
+{
+    movz(rd, (uint16_t)(imm & 0xffffu), 0, true);
+    if (imm >> 16) {
+        if ((imm >> 16) & 0xffffu) movk(rd, (uint16_t)(imm >> 16), 16, true);
+        if ((imm >> 32) & 0xffffu) movk(rd, (uint16_t)(imm >> 32), 32, true);
+        if ((imm >> 48) & 0xffffu) movk(rd, (uint16_t)(imm >> 48), 48, true);
+    }
+}
+
+void A64Builder::mov_imm32(int rd, uint32_t imm)
+{
+    movz(rd, (uint16_t)(imm & 0xffffu), 0, false);
+    if (imm >> 16) movk(rd, (uint16_t)(imm >> 16), 16, false);
+}
+
+void A64Builder::mov_reg(int rd, int rn)
+{
+    /* mov Xd, Xn == ORR Xd, XZR, Xn */
+    orr_reg(true, rd, 31, rn);
+}
+
+void A64Builder::mov_wreg(int rd, int rn)
+{
+    orr_reg(false, rd, 31, rn);
+}
+
+void A64Builder::add_imm(bool is64, int rd, int rn, uint16_t imm12)
+{
+    emit((is64 ? 0x91000000u : 0x11000000u) | ((uint32_t)imm12 << 10) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::sub_imm(bool is64, int rd, int rn, uint16_t imm12)
+{
+    emit((is64 ? 0xD1000000u : 0x51000000u) | ((uint32_t)imm12 << 10) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::add_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0x8B000000u : 0x0B000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::adds_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0xAB000000u : 0x2B000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::adcs_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0xBA000000u : 0x3A000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::sub_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0xCB000000u : 0x4B000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::subs_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0xEB000000u : 0x6B000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::sbcs_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0xFA000000u : 0x7A000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::and_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0x8A000000u : 0x0A000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::bic_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0x8A200000u : 0x0A200000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::orr_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0xAA000000u : 0x2A000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::eor_reg(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0xCA000000u : 0x4A000000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::lslv(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0x9AC02000u : 0x1AC02000u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::lsrv(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0x9AC02400u : 0x1AC02400u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::asrv(bool is64, int rd, int rn, int rm)
+{
+    emit((is64 ? 0x9AC02800u : 0x1AC02800u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::lsl_imm(bool is64, int rd, int rn, unsigned shift)
+{
+    if (is64) shift &= 63u; else shift &= 31u;
+    if (!shift) { if (is64) mov_reg(rd, rn); else mov_wreg(rd, rn); return; }
+    const uint32_t width = is64 ? 64u : 32u;
+    const uint32_t immr = (width - shift) & (width - 1u);
+    const uint32_t imms = (width - 1u) - shift;
+    emit((is64 ? 0xD3400000u : 0x53000000u) | (immr << 16) |
+         (imms << 10) | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::lsr_imm(bool is64, int rd, int rn, unsigned shift)
+{
+    if (is64) shift &= 63u; else shift &= 31u;
+    if (!shift) { if (is64) mov_reg(rd, rn); else mov_wreg(rd, rn); return; }
+    const uint32_t width = is64 ? 64u : 32u;
+    const uint32_t imms = width - 1u;
+    emit((is64 ? 0xD3400000u : 0x53000000u) | (shift << 16) |
+         (imms << 10) | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::ror_imm(bool is64, int rd, int rn, unsigned shift)
+{
+    if (is64) shift &= 63u; else shift &= 31u;
+    if (!shift) { if (is64) mov_reg(rd, rn); else mov_wreg(rd, rn); return; }
+    emit((is64 ? 0x93C00000u : 0x13800000u) | reg_field(rn) << 11 |
+         (shift << 10) | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::cset(bool is64, int rd, int cond)
+{
+    emit((is64 ? 0x9A800400u : 0x1A800400u) | (31u << 16) |
+         (((uint32_t)cond ^ 1u) << 12) | (31u << 5) | rd_field(rd));
+}
+
+void A64Builder::mul(bool is64, int rd, int rn, int rm)
+{
+    /* MADD Xd, Xn, Xm, XZR */
+    emit((is64 ? 0x9B007C00u : 0x1B007C00u) | rm_field(rm) |
+         reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::sxtb(int rd, int rn)
+{
+    emit(0x93401C00u | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::sxth(int rd, int rn)
+{
+    emit(0x93403C00u | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::sxtw(int rd, int rn)
+{
+    emit(0x93407C00u | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::ldr_uoff(bool is64, int rt, int rn, uint32_t off)
+{
+    const uint32_t scale = is64 ? 8u : 4u;
+    assert((off % scale) == 0 && (off / scale) <= 0xfffu);
+    const uint32_t imm12 = off / scale;
+    emit((is64 ? 0xF9400000u : 0xB9400000u) | (imm12 << 10) |
+         reg_field(rn) | rd_field(rt));
+}
+
+void A64Builder::str_uoff(bool is64, int rt, int rn, uint32_t off)
+{
+    const uint32_t scale = is64 ? 8u : 4u;
+    assert((off % scale) == 0 && (off / scale) <= 0xfffu);
+    const uint32_t imm12 = off / scale;
+    emit((is64 ? 0xF9000000u : 0xB9000000u) | (imm12 << 10) |
+         reg_field(rn) | rd_field(rt));
+}
+
+void A64Builder::ldrb_uoff(int rt, int rn, uint32_t off)
+{
+    assert(off <= 0xfffu);
+    emit(0x39400000u | (off << 10) | reg_field(rn) | rd_field(rt));
+}
+
+void A64Builder::ldrh_uoff(int rt, int rn, uint32_t off)
+{
+    assert((off & 1u) == 0 && (off >> 1) <= 0xfffu);
+    emit(0x79400000u | ((off >> 1) << 10) | reg_field(rn) | rd_field(rt));
+}
+
+void A64Builder::ldrb_reg(int rt, int rn, int rm)
+{
+    emit(0x38606800u | rm_field(rm) | reg_field(rn) | rd_field(rt));
+}
+
+void A64Builder::strb_uoff(int rt, int rn, uint32_t off)
+{
+    assert(off <= 0xfffu);
+    emit(0x39000000u | (off << 10) | reg_field(rn) | rd_field(rt));
+}
+
+void A64Builder::strh_uoff(int rt, int rn, uint32_t off)
+{
+    assert((off & 1u) == 0 && (off >> 1) <= 0xfffu);
+    emit(0x79000000u | ((off >> 1) << 10) | reg_field(rn) | rd_field(rt));
+}
+
+void A64Builder::rev_w(int rd, int rn)
+{
+    emit(0x5AC00800u | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::rev16_w(int rd, int rn)
+{
+    emit(0x5AC00400u | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::rev_x(int rd, int rn)
+{
+    emit(0xDAC00C00u | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::fmov_s_w(int fd, int wn)
+{
+    assert(fd >= 0 && fd < 32 && wn >= 0 && wn < 32);
+    emit(0x1E270000u | reg_field(wn) | ((uint32_t)fd & 31u));
+}
+
+void A64Builder::fmov_w_s(int wn, int fs)
+{
+    assert(wn >= 0 && wn < 32 && fs >= 0 && fs < 32);
+    emit(0x1E260000u | ((uint32_t)fs << 5) | ((uint32_t)wn & 31u));
+}
+
+void A64Builder::fcvt_d_s(int dd, int fs)
+{
+    assert(dd >= 0 && dd < 32 && fs >= 0 && fs < 32);
+    emit(0x1E22C000u | ((uint32_t)fs << 5) | ((uint32_t)dd & 31u));
+}
+
+void A64Builder::fcvt_s_d(int ds, int dd)
+{
+    assert(ds >= 0 && ds < 32 && dd >= 0 && dd < 32);
+    emit(0x1E624000u | ((uint32_t)dd << 5) | ((uint32_t)ds & 31u));
+}
+
+void A64Builder::ldr_d_uoff(int dt, int rn, uint32_t off)
+{
+    assert((off & 7u) == 0 && (off >> 3) <= 0xfffu);
+    emit(0xFD400000u | ((off >> 3) << 10) | reg_field(rn) | ((uint32_t)dt & 31u));
+}
+
+void A64Builder::str_d_uoff(int dt, int rn, uint32_t off)
+{
+    assert((off & 7u) == 0 && (off >> 3) <= 0xfffu);
+    emit(0xFD000000u | ((off >> 3) << 10) | reg_field(rn) | ((uint32_t)dt & 31u));
+}
+
+void A64Builder::fadd_d(int rd, int rn, int rm)
+{
+    emit(0x1E602800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fsub_d(int rd, int rn, int rm)
+{
+    emit(0x1E603800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fmul_d(int rd, int rn, int rm)
+{
+    emit(0x1E600800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fdiv_d(int rd, int rn, int rm)
+{
+    emit(0x1E601800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fsqrt_d(int rd, int rn)
+{
+    emit(0x1E61C000u | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fmadd_d(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F400000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+void A64Builder::fmsub_d(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F408000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+void A64Builder::fnmadd_d(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F600000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+void A64Builder::fnmsub_d(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F608000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+void A64Builder::fadd_s(int rd, int rn, int rm)
+{
+    emit(0x1E202800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fsub_s(int rd, int rn, int rm)
+{
+    emit(0x1E203800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fmul_s(int rd, int rn, int rm)
+{
+    emit(0x1E200800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fdiv_s(int rd, int rn, int rm)
+{
+    emit(0x1E201800u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fsqrt_s(int rd, int rn)
+{
+    emit(0x1E21C000u | reg_field(rn) | rd_field(rd));
+}
+void A64Builder::fmadd_s(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F000000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+void A64Builder::fmsub_s(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F008000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+void A64Builder::fnmadd_s(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F200000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+void A64Builder::fnmsub_s(int rd, int rn, int rm, int ra)
+{
+    emit(0x1F208000u | rm_field(rm) | reg_field(rn) | (((uint32_t)ra & 31u) << 10) | rd_field(rd));
+}
+
+void A64Builder::fcmp_d(int rn, int rm)
+{
+    emit(0x1E602000u | rm_field(rm) | reg_field(rn));
+}
+
+size_t A64Builder::cbz_placeholder(bool is64, int rt, bool nz)
+{
+    const uint32_t base = (is64 ? (nz ? 0xB5000000u : 0xB4000000u)
+                               : (nz ? 0x35000000u : 0x34000000u));
+    const size_t at = words.size();
+    emit(base | rd_field(rt));
+    return at;
+}
+
+void A64Builder::patch_cbz(size_t at, size_t target)
+{
+    assert(at < words.size() && target <= words.size());
+    const int64_t delta = (int64_t)target - (int64_t)at;
+    assert(delta >= -(1 << 18) && delta <= (1 << 18));
+    const uint32_t imm19 = (uint32_t)(delta & 0x7FFFF);
+    words[at] |= (imm19 << 5);
+}
+
+size_t A64Builder::b_placeholder()
+{
+    const size_t at = words.size();
+    emit(0x14000000u);
+    return at;
+}
+
+void A64Builder::patch_b(size_t at, size_t target)
+{
+    assert(at < words.size() && target <= words.size());
+    const int64_t delta = (int64_t)target - (int64_t)at;
+    assert(delta >= -(1 << 25) && delta <= (1 << 25));
+    words[at] |= (uint32_t)(delta & 0x03FFFFFF);
+}
+
+void A64Builder::blr_reg(int rn)
+{
+    emit(0xD63F0000u | reg_field(rn));
+}
+
+void A64Builder::br_reg(int rn)
+{
+    emit(0xD61F0000u | reg_field(rn));
+}
+
+void A64Builder::ret()
+{
+    emit(0xD65F03C0u);
+}
+
+void A64Builder::dmb_ish()
+{
+    emit(0xD5033BBFu);
+}
+
+void A64Builder::isb()
+{
+    emit(0xD5033FDFu);
+}
