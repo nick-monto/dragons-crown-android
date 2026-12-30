@@ -384,6 +384,21 @@ void A64Builder::fcvtzs_w_d(int wd, int dn)
     emit(0x1E780000u | reg_field(dn) | rd_field(wd));
 }
 
+void A64Builder::fcvtzs_x_d(int xd, int dn)
+{
+    emit(0x9E780000u | reg_field(dn) | rd_field(xd));
+}
+
+void A64Builder::clz_w(int rd, int rn)
+{
+    emit(0x5AC01000u | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::clz_x(int rd, int rn)
+{
+    emit(0xDAC01000u | reg_field(rn) | rd_field(rd));
+}
+
 void A64Builder::scvtf_d_x(int dd, int xn)
 {
     emit(0x9E620000u | reg_field(xn) | rd_field(dd));

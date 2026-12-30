@@ -88,7 +88,10 @@ struct A64Builder {
     void fnmsub_s(int rd, int rn, int rm, int ra);
     void fcmp_d(int rn, int rm);
     void fcvtzs_w_d(int wd, int dn);
+    void fcvtzs_x_d(int xd, int dn);
     void scvtf_d_x(int dd, int xn);
+    void clz_w(int rd, int rn);
+    void clz_x(int rd, int rn);
     void smull(int rd, int rn, int rm);
     void umull(int rd, int rn, int rm);
     void ldar_x(int rt, int rn);

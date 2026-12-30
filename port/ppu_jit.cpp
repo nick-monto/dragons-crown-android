@@ -31,16 +31,57 @@ void dcps3_ppu_prof_slow(uint16_t op, int is_fp)
 static bool vmx_mem_read(void*, uint32_t ea, void* out, size_t n)
 {
     uint8_t* d = (uint8_t*)out;
-    for (size_t i = 0; i < n; i++)
+    size_t i = 0;
+    while (n - i >= 8) {
+        const uint64_t v = dcps3_jit_mem_read(ea + (uint32_t)i, 8, 0);
+        d[i] = (uint8_t)(v >> 56); d[i + 1] = (uint8_t)(v >> 48);
+        d[i + 2] = (uint8_t)(v >> 40); d[i + 3] = (uint8_t)(v >> 32);
+        d[i + 4] = (uint8_t)(v >> 24); d[i + 5] = (uint8_t)(v >> 16);
+        d[i + 6] = (uint8_t)(v >> 8); d[i + 7] = (uint8_t)v;
+        i += 8;
+    }
+    while (n - i >= 4) {
+        const uint32_t v = (uint32_t)dcps3_jit_mem_read(ea + (uint32_t)i, 4, 0);
+        d[i] = (uint8_t)(v >> 24); d[i + 1] = (uint8_t)(v >> 16);
+        d[i + 2] = (uint8_t)(v >> 8); d[i + 3] = (uint8_t)v;
+        i += 4;
+    }
+    while (n - i >= 2) {
+        const uint16_t v = (uint16_t)dcps3_jit_mem_read(ea + (uint32_t)i, 2, 0);
+        d[i] = (uint8_t)(v >> 8); d[i + 1] = (uint8_t)v;
+        i += 2;
+    }
+    while (i < n) {
         d[i] = (uint8_t)dcps3_jit_mem_read(ea + (uint32_t)i, 1, 0);
+        i++;
+    }
     return true;
 }
 
 static bool vmx_mem_write(void*, uint32_t ea, const void* in, size_t n)
 {
     const uint8_t* d = (const uint8_t*)in;
-    for (size_t i = 0; i < n; i++)
-        dcps3_jit_mem_write(ea + (uint32_t)i, 1, d[i]);
+    size_t i = 0;
+    while (n - i >= 8) {
+        const uint64_t v = ((uint64_t)d[i] << 56) | ((uint64_t)d[i + 1] << 48) |
+                           ((uint64_t)d[i + 2] << 40) | ((uint64_t)d[i + 3] << 32) |
+                           ((uint64_t)d[i + 4] << 24) | ((uint64_t)d[i + 5] << 16) |
+                           ((uint64_t)d[i + 6] << 8) | d[i + 7];
+        dcps3_jit_mem_write(ea + (uint32_t)i, 8, v);
+        i += 8;
+    }
+    while (n - i >= 4) {
+        const uint32_t v = ((uint32_t)d[i] << 24) | ((uint32_t)d[i + 1] << 16) |
+                           ((uint32_t)d[i + 2] << 8) | d[i + 3];
+        dcps3_jit_mem_write(ea + (uint32_t)i, 4, v);
+        i += 4;
+    }
+    while (n - i >= 2) {
+        const uint16_t v = (uint16_t)(((uint16_t)d[i] << 8) | d[i + 1]);
+        dcps3_jit_mem_write(ea + (uint32_t)i, 2, v);
+        i += 2;
+    }
+    while (i < n) { dcps3_jit_mem_write(ea + (uint32_t)i, 1, d[i]); i++; }
     return true;
 }
 
@@ -1085,6 +1126,17 @@ bool emit_fp_arith(A64Builder& b, const PpuInsn& in)
         b.str_uoff(true, 9, 19, fpr_off(in.rd));
         return true;
     }
+    if (in.op == PPU_OP_FCTIDZ) {
+        b.ldr_d_uoff(0, 19, fpr_off(in.rb));
+        b.fcvtzs_x_d(9, 0);
+        b.fcmp_d(0, 0);
+        b.cset(false, 10, 6);             /* VS: unordered */
+        const size_t not_nan = b.cbz_placeholder(false, 10, false);
+        b.movz(9, 0x8000, 48, true);      /* PPU NaN result */
+        b.patch_cbz(not_nan, b.pos());
+        b.str_uoff(true, 9, 19, fpr_off(in.rd));
+        return true;
+    }
     if (in.op == PPU_OP_FCFID) {
         b.ldr_uoff(true, 9, 19, fpr_off(in.rb));
         b.scvtf_d_x(0, 9);
@@ -1210,6 +1262,82 @@ bool emit_fp_arith(A64Builder& b, const PpuInsn& in)
     return true;
 }
 
+uint32_t vr_off(int r) { return (uint32_t)offsetof(PpuState, vr) + (uint32_t)r * 16u; }
+
+bool emit_vmx(A64Builder& b, const PpuInsn& in)
+{
+    const uint32_t raw = in.raw;
+    const uint32_t opcd = raw >> 26;
+    if (opcd == 4) {
+        const uint32_t xo = raw & 0x7ffu;
+        if (xo == 1156) { /* vor */
+            b.add_imm(true, 11, 19, (uint16_t)vr_off(in.ra));
+            b.ldr_q(0, 11, 0);
+            b.add_imm(true, 12, 19, (uint16_t)vr_off(in.rb));
+            b.ldr_q(1, 12, 0);
+            b.neon_orr(2, 0, 1);
+            b.add_imm(true, 11, 19, (uint16_t)vr_off(in.rd));
+            b.str_q(2, 11, 0);
+            return true;
+        }
+        if (xo == 652) { /* vspltw */
+            b.add_imm(true, 11, 19, (uint16_t)vr_off(in.rb));
+            b.ldr_uoff(false, 9, 11, (uint32_t)((in.ra & 3u) * 4u));
+            b.neon_dup(0, 9, 2);
+            b.add_imm(true, 11, 19, (uint16_t)vr_off(in.rd));
+            b.str_q(0, 11, 0);
+            return true;
+        }
+        if (xo == 908) { /* vspltisw */
+            int imm = (int)(in.ra & 31u);
+            if (imm >= 16) imm -= 32;
+            uint32_t v = (uint32_t)(int32_t)imm;
+            v = (v >> 24) | ((v >> 8) & 0x0000FF00u) |
+                ((v << 8) & 0x00FF0000u) | (v << 24);
+            b.mov_imm32(9, v);
+            b.neon_dup(0, 9, 2);
+            b.add_imm(true, 11, 19, (uint16_t)vr_off(in.rd));
+            b.str_q(0, 11, 0);
+            return true;
+        }
+    }
+    if (opcd == 31) {
+        const uint32_t xo = (raw >> 1) & 0x3ffu;
+        const bool is_load = (xo == 103 || xo == 359); /* lvx / lvxl */
+        const bool is_store = (xo == 231 || xo == 487); /* stvx / stvxl */
+        if ((is_load || is_store) && vm_base && (!is_store || fast_store_ok())) {
+            emit_ea(b, in, true);
+            b.mov_imm32(10, ~15u);
+            b.and_reg(false, 9, 9, 10);
+            if (is_load) {
+                const size_t skip_page = emit_page_check(b, 1);
+                b.add_reg(true, 11, 21, 9);
+                b.ldr_q(0, 11, 0);
+                b.add_imm(true, 12, 19, (uint16_t)vr_off(in.rd));
+                b.str_q(0, 12, 0);
+                const size_t skip_direct = b.b_placeholder();
+                const size_t slow_pos = b.pos();
+                b.patch_cbz(skip_page, slow_pos);
+                emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+                b.patch_b(skip_direct, b.pos());
+                return true;
+            }
+            const size_t skip_page = emit_page_check(b, 8);
+            b.add_imm(true, 12, 19, (uint16_t)vr_off(in.rd));
+            b.ldr_q(0, 12, 0);
+            b.add_reg(true, 11, 21, 9);
+            b.str_q(0, 11, 0);
+            const size_t skip_direct = b.b_placeholder();
+            const size_t slow_pos = b.pos();
+            b.patch_cbz(skip_page, slow_pos);
+            emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+            b.patch_b(skip_direct, b.pos());
+            return true;
+        }
+    }
+    return emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+}
+
 bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
                 const LoopLabels* labels)
 {
@@ -1220,7 +1348,7 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
         b.dmb_ish();
         return true;
     case PPU_OP_VMX:
-        return emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+        return emit_vmx(b, in);
     case PPU_OP_ISYNC:
     case PPU_OP_DCBT:
     case PPU_OP_DCBTST:
@@ -1355,6 +1483,14 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
         b.eor_reg(true, 9, 9, 10);
         store_gpr(b, 9, in.ra);
         return true;
+    case PPU_OP_NOR:
+        b.ldr_uoff(true, 9, 19, gpr_off(in.rd));
+        b.ldr_uoff(true, 10, 19, gpr_off(in.rb));
+        b.orr_reg(true, 9, 9, 10);
+        b.movn(11, 0, 0, true);
+        b.eor_reg(true, 9, 9, 11);
+        store_gpr(b, 9, in.ra);
+        return true;
     case PPU_OP_ORI:
         b.ldr_uoff(true, 9, 19, gpr_off(in.rd));
         b.mov_imm64(10, (uint64_t)in.imm);
@@ -1456,6 +1592,15 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
         store_gpr(b, 9, in.rd);
         return true;
     }
+    case PPU_OP_SUBFIC: {
+        b.ldr_uoff(true, 9, 19, gpr_off(in.ra));
+        b.mov_imm64(10, (uint64_t)(int64_t)in.simm);
+        b.subs_reg(true, 9, 10, 9);
+        b.cset(false, 12, 2);
+        emit_set_ca_w12(b);
+        store_gpr(b, 9, in.rd);
+        return true;
+    }
     case PPU_OP_SUBFC: {
         b.ldr_uoff(true, 9, 19, gpr_off(in.rb));
         b.ldr_uoff(true, 10, 19, gpr_off(in.ra));
@@ -1495,7 +1640,9 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
         return true;
     }
     case PPU_OP_CROR:
-    case PPU_OP_CRORC: {
+    case PPU_OP_CRORC:
+    case PPU_OP_CRNOR:
+    case PPU_OP_CRNAND: {
         b.ldr_uoff(false, 9, 19, kCrOff);
         const unsigned sha = 31u - (in.cr_ba & 31u);
         const unsigned shb = 31u - (in.cr_bb & 31u);
@@ -1505,7 +1652,13 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
         if (shb) b.lsr_imm(false, 12, 9, shb); else b.mov_wreg(12, 9);
         b.and_reg(false, 12, 12, 11);
         if (in.op == PPU_OP_CRORC) b.eor_reg(false, 12, 12, 11);
-        b.orr_reg(false, 10, 10, 12);
+        if (in.op == PPU_OP_CRNAND) {
+            b.and_reg(false, 10, 10, 12);
+            b.eor_reg(false, 10, 10, 11);
+        } else {
+            b.orr_reg(false, 10, 10, 12);
+            if (in.op == PPU_OP_CRNOR) b.eor_reg(false, 10, 10, 11);
+        }
         const unsigned sht = 31u - (in.cr_bt & 31u);
         b.mov_imm32(13, ~(1u << sht));
         b.and_reg(false, 9, 9, 13);
@@ -1514,6 +1667,16 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
         b.str_uoff(false, 9, 19, kCrOff);
         return true;
     }
+    case PPU_OP_CNTLZW:
+        b.ldr_uoff(false, 9, 19, gpr_off(in.rd));
+        b.clz_w(9, 9);
+        store_gpr(b, 9, in.ra);
+        return true;
+    case PPU_OP_CNTLZD:
+        b.ldr_uoff(true, 9, 19, gpr_off(in.rd));
+        b.clz_x(9, 9);
+        store_gpr(b, 9, in.ra);
+        return true;
     case PPU_OP_RLDICL:
     case PPU_OP_RLDICR:
     case PPU_OP_RLDIC: {
@@ -1578,15 +1741,12 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
     case PPU_OP_MCRF:
     case PPU_OP_CRAND:
     case PPU_OP_CRXOR:
-    case PPU_OP_CRNOR:
-    case PPU_OP_CRNAND:
     case PPU_OP_CREQV:
     case PPU_OP_CRANDC:
     case PPU_OP_LWARX:
     case PPU_OP_LDARX:
     case PPU_OP_STWCX:
     case PPU_OP_STDCX:
-    case PPU_OP_SUBFIC:
     case PPU_OP_ADDE:
     case PPU_OP_ADDME:
     case PPU_OP_SUBFE:
@@ -1599,12 +1759,9 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
     case PPU_OP_DIVD:
     case PPU_OP_DIVDU:
     case PPU_OP_NAND:
-    case PPU_OP_NOR:
     case PPU_OP_EQV:
     case PPU_OP_ANDC:
     case PPU_OP_ORC:
-    case PPU_OP_CNTLZW:
-    case PPU_OP_CNTLZD:
     case PPU_OP_SRAW:
     case PPU_OP_SRAD:
     case PPU_OP_SRADI:
@@ -1639,7 +1796,6 @@ bool emit_insn(A64Builder& b, const PpuInsn& in, uint32_t pc, bool* ended,
     case PPU_OP_FCTIW:
     case PPU_OP_FCTIWZ:
     case PPU_OP_FCTID:
-    case PPU_OP_FCTIDZ:
     case PPU_OP_FCFID:
     case PPU_OP_FCMPU:
     case PPU_OP_FCMPO:
