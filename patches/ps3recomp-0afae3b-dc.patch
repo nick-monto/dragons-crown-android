@@ -3576,7 +3576,7 @@ index be77bfd..880f34d 100644
      g_spu_force_ch_block = 1;   /* an empty RdInMbox must park, not fabricate 0 */
  
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index c0764d5..24be796 100644
+index c0764d5..0bec458 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -1,9 +1,9 @@
@@ -3761,7 +3761,7 @@ index c0764d5..24be796 100644
              g_spu_job_ls_discard = 0;
              if (j->t_submit) {
                  t_ran = spu_wl_now_ns();
-@@ -1868,8 +1867,16 @@ static int spu_task_pool_submit(spu_async_job* j)
+@@ -1868,8 +1867,63 @@ static int spu_task_pool_submit(spu_async_job* j)
      return !queued;
  }
  
@@ -3774,13 +3774,60 @@ index c0764d5..24be796 100644
 +volatile uint32_t g_spurs_job_last_ea = 0;
 +volatile LONG     g_spurs_job_last_image = -1;
 +
++/* SPU_JOBPROF=<secs>: Dragon's Crown's CRI audio jobs are unlifted raw blobs
++ * and take the miss path below. Time them per image fingerprint and print a
++ * steady-state table every <secs>, matching the lifted-path jobprof above. */
++static int spu_jobprof_miss_secs(void)
++{
++    static int secs = -1;
++    if (secs < 0) {
++        const char* e = getenv("SPU_JOBPROF");
++        secs = e ? atoi(e) : 0;
++    }
++    return secs;
++}
++
++static void spu_jobprof_miss_add(uint64_t fp, uint32_t size, uint64_t ns, int secs)
++{
++    struct Ent { uint64_t fp; uint32_t size; uint64_t n, total_ns; };
++    static struct Ent e[32];
++    static volatile long lock;
++    static uint64_t last_ns;
++    while (__sync_lock_test_and_set(&lock, 1)) { }
++    int i;
++    for (i = 0; i < 32; i++)
++        if (e[i].n && e[i].fp == fp && e[i].size == size) break;
++    if (i == 32)
++        for (i = 0; i < 32; i++) if (!e[i].n) break;
++    if (i < 32) {
++        if (!e[i].n) { e[i].fp = fp; e[i].size = size; }
++        e[i].n++;
++        e[i].total_ns += ns;
++    }
++    uint64_t now = spu_wl_now_ns();
++    if (!last_ns) last_ns = now;
++    if (now - last_ns >= (uint64_t)secs * 1000000000ull) {
++        for (int k = 0; k < 32; k++) {
++            if (!e[k].n) continue;
++            fprintf(stderr, "[jobprof] fp=0x%016llX size=%u n=%llu total=%.2fs avg=%.1fus\n",
++                    (unsigned long long)e[k].fp, e[k].size,
++                    (unsigned long long)e[k].n, e[k].total_ns / 1e9,
++                    e[k].total_ns / 1e3 / (double)e[k].n);
++            e[k].n = 0;
++            e[k].total_ns = 0;
++        }
++        last_ns = now;
++    }
++    __sync_lock_release(&lock);
++}
++
 +static int spu_workload_dispatch_job_impl(const uint8_t* image, uint32_t image_size,
 +                                          uint32_t job_ea, const uint8_t* desc,
 +                                          uint32_t desc_buf_size, uint32_t job_desc_size)
  {
      if (!image || image_size == 0) return 0;
  
-@@ -1879,14 +1886,10 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1879,14 +1933,10 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      for (unsigned i = 0; i < s_registry_count; i++)
          if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
      if (!fn) {
@@ -3799,7 +3846,7 @@ index c0764d5..24be796 100644
          /* SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be
           * lifted and registered. SPURS job binaries are raw code+data blobs
           * the title loads from its own data files -- unlike sys_spu_image
-@@ -1911,7 +1914,18 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1911,7 +1961,22 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                    }
                }
            } }
@@ -3810,16 +3857,20 @@ index c0764d5..24be796 100644
 +         * EBOOT that the ELF extractor cannot see. */
 +        g_spurs_job_last_ea = job_ea;
 +        g_spurs_job_last_image = -1;
++        const int miss_prof = spu_jobprof_miss_secs();
++        const uint64_t miss_t0 = miss_prof ? spu_wl_now_ns() : 0;
 +        InterlockedIncrement(&g_spurs_job_total);
 +        InterlockedIncrement(&g_spurs_job_inflight);
 +        int miss_rc = spu_run_spurs_job_desc(NULL, 0, desc, desc_buf_size,
 +                                             job_ea, job_desc_size);
 +        InterlockedDecrement(&g_spurs_job_inflight);
++        if (miss_prof)
++            spu_jobprof_miss_add(fp, image_size, spu_wl_now_ns() - miss_t0, miss_prof);
 +        return miss_rc == 0 ? 1 : 0;
      }
      /* Two lines plus two explicit flushes PER JOB. A title running its audio
       * chain does ~1500 jobs/s, so this alone was ~6k writes/s through one FILE
-@@ -1928,13 +1942,22 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1928,13 +1993,22 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
       * 5 s, per thread. The answer to "is the render thread slow because of
       * how many jobs it runs or how long each one takes". */
      static int s_stats = -1;
@@ -3844,7 +3895,7 @@ index c0764d5..24be796 100644
      if (s_stats || s_prof) {
          uint64_t t1 = spu_wl_now_ns();
          if (s_stats) {
-@@ -1949,7 +1972,9 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1949,7 +2023,9 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
              }
          }
          if (s_prof) {
@@ -3855,7 +3906,7 @@ index c0764d5..24be796 100644
              double now = t1 * 1e-9;
              unsigned k = (unsigned)image_id & 63;
              acc[k] += (t1 - t0) * 1e-9; cnt[k]++;
-@@ -1970,6 +1995,23 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1970,6 +2046,23 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      return 1;
  }
  
@@ -3879,7 +3930,7 @@ index c0764d5..24be796 100644
  /* ---- SPURS task signal channel (real WAIT_SIGNAL semantics) --------------
   *
   * Mirrors the kernel/RPCS3 contract (spursTasksetProcessSyscall):
-@@ -2465,6 +2507,10 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
+@@ -2465,6 +2558,10 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
       * CreateTask was most of its cost -- Drakengard 3's PhysX creates 20-30
       * tasks a frame. */
      uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
@@ -3890,7 +3941,7 @@ index c0764d5..24be796 100644
      spu_lifted_entry_fn fn = NULL;
      int image_id = 0;
      for (unsigned i = 0; i < s_registry_count; i++)
-@@ -2491,10 +2537,12 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
+@@ -2491,10 +2588,12 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
                        fprintf(stderr, "[spu_workload] wrote %s\n", _path); }
                }
            } }

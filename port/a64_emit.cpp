@@ -379,6 +379,31 @@ void A64Builder::fcmp_d(int rn, int rm)
     emit(0x1E602000u | rm_field(rm) | reg_field(rn));
 }
 
+void A64Builder::fcvtzs_w_d(int wd, int dn)
+{
+    emit(0x1E780000u | reg_field(dn) | rd_field(wd));
+}
+
+void A64Builder::scvtf_d_x(int dd, int xn)
+{
+    emit(0x9E620000u | reg_field(xn) | rd_field(dd));
+}
+
+void A64Builder::smull(int rd, int rn, int rm)
+{
+    emit(0x9B207C00u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::umull(int rd, int rn, int rm)
+{
+    emit(0x9BA07C00u | rm_field(rm) | reg_field(rn) | rd_field(rd));
+}
+
+void A64Builder::ldar_x(int rt, int rn)
+{
+    emit(0xC8DFFC00u | reg_field(rn) | rd_field(rt));
+}
+
 size_t A64Builder::cbz_placeholder(bool is64, int rt, bool nz)
 {
     const uint32_t base = (is64 ? (nz ? 0xB5000000u : 0xB4000000u)
@@ -430,6 +455,84 @@ void A64Builder::ret()
 void A64Builder::dmb_ish()
 {
     emit(0xD5033BBFu);
+}
+
+/* ---- Advanced SIMD (NEON) ---- */
+namespace {
+uint32_t neon3(int vd, int vn, int vm, int u, int size, int opcode)
+{
+    return 0x4E200400u | ((uint32_t)u << 29) | ((uint32_t)size << 22) |
+           ((uint32_t)vm << 16) | ((uint32_t)opcode << 11) |
+           ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+int neon_esize(int esize) { return 1 << esize; } /* imm5: B=1, H=2, S=4 */
+}
+
+void A64Builder::ldr_q(int qt, int rn, uint32_t off)
+{
+    assert((off & 15u) == 0 && (off >> 4) <= 0xFFFu);
+    emit(0x3DC00000u | ((off >> 4) << 10) | reg_field(rn) | rd_field(qt));
+}
+
+void A64Builder::str_q(int qt, int rn, uint32_t off)
+{
+    assert((off & 15u) == 0 && (off >> 4) <= 0xFFFu);
+    emit(0x3D800000u | ((off >> 4) << 10) | reg_field(rn) | rd_field(qt));
+}
+
+void A64Builder::neon_dup(int vd, int wn, int esize)
+{
+    assert(esize >= 0 && esize <= 2);
+    emit(0x4E000C00u | ((uint32_t)neon_esize(esize) << 16) |
+         reg_field(wn) | rd_field(vd));
+}
+
+void A64Builder::neon_add(int vd, int vn, int vm, int esize)
+{ assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 0, esize, 16)); }
+
+void A64Builder::neon_sub(int vd, int vn, int vm, int esize)
+{ assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 1, esize, 16)); }
+
+void A64Builder::neon_cmeq(int vd, int vn, int vm, int esize)
+{ assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 1, esize, 17)); }
+
+void A64Builder::neon_cmgt(int vd, int vn, int vm, int esize)
+{ assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 0, esize, 6)); }
+
+void A64Builder::neon_cmhi(int vd, int vn, int vm, int esize)
+{ assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 1, esize, 6)); }
+
+void A64Builder::neon_and(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 0, 0, 3)); }
+void A64Builder::neon_orr(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 0, 2, 3)); }
+void A64Builder::neon_eor(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 1, 0, 3)); }
+void A64Builder::neon_bic(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 0, 1, 3)); }
+void A64Builder::neon_orn(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 0, 3, 3)); }
+
+void A64Builder::neon_mvn(int vd, int vn)
+{
+    emit(0x6E205800u | reg_field(vn) | rd_field(vd));
+}
+
+void A64Builder::neon_ushl(int vd, int vn, int vm, int esize)
+{ assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 1, esize, 8)); }
+
+void A64Builder::neon_sshl(int vd, int vn, int vm, int esize)
+{ assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 0, esize, 8)); }
+
+void A64Builder::neon_tbl1(int vd, int vn, int vm)
+{
+    emit(0x4E000000u | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd);
+}
+
+void A64Builder::neon_tbl2(int vd, int vn, int vt)
+{
+    emit(0x4E002000u | ((uint32_t)vt << 16) | ((uint32_t)vn << 5) | (uint32_t)vd);
+    /* second table is vn + 1 */
+}
+
+void A64Builder::neon_rev32(int vd, int vn)
+{
+    emit(0x6E200800u | reg_field(vn) | rd_field(vd));
 }
 
 void A64Builder::isb()

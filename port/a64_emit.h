@@ -87,6 +87,11 @@ struct A64Builder {
     void fnmadd_s(int rd, int rn, int rm, int ra);
     void fnmsub_s(int rd, int rn, int rm, int ra);
     void fcmp_d(int rn, int rm);
+    void fcvtzs_w_d(int wd, int dn);
+    void scvtf_d_x(int dd, int xn);
+    void smull(int rd, int rn, int rm);
+    void umull(int rd, int rn, int rm);
+    void ldar_x(int rt, int rn);
 
     size_t cbz_placeholder(bool is64, int rt, bool nz = false);
     void patch_cbz(size_t at, size_t target);
@@ -98,6 +103,28 @@ struct A64Builder {
     void ret();
     void dmb_ish();
     void isb();
+
+    /* Advanced SIMD (NEON) helpers. Vector registers are 0..31, esize is
+     * 0=8-bit, 1=16-bit, 2=32-bit lanes. */
+    void ldr_q(int qt, int rn, uint32_t off);
+    void str_q(int qt, int rn, uint32_t off);
+    void neon_dup(int vd, int wn, int esize);
+    void neon_add(int vd, int vn, int vm, int esize);
+    void neon_sub(int vd, int vn, int vm, int esize);
+    void neon_cmeq(int vd, int vn, int vm, int esize);
+    void neon_cmgt(int vd, int vn, int vm, int esize);
+    void neon_cmhi(int vd, int vn, int vm, int esize);
+    void neon_and(int vd, int vn, int vm);
+    void neon_orr(int vd, int vn, int vm);
+    void neon_eor(int vd, int vn, int vm);
+    void neon_bic(int vd, int vn, int vm);
+    void neon_orn(int vd, int vn, int vm);
+    void neon_mvn(int vd, int vn);
+    void neon_ushl(int vd, int vn, int vm, int esize);
+    void neon_sshl(int vd, int vn, int vm, int esize);
+    void neon_tbl1(int vd, int vn, int vm);
+    void neon_tbl2(int vd, int vn, int vt);
+    void neon_rev32(int vd, int vn);
 };
 
 #endif

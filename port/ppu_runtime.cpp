@@ -21,7 +21,12 @@ struct JitEntry {
     PpuJitBlock block;
     uint32_t pc = 0;
     bool failed = false;
+    PpuJitChainEntry chain{};
 };
+
+extern "C" {
+const PpuJitChainEntry* g_ppu_jit_chain[PPU_JIT_FAST_SLOTS];
+}
 
 extern "C" {
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
@@ -268,7 +273,7 @@ std::mutex s_jit_lock;
  * s_jit_cache are node-stable, so a published pointer stays valid for the
  * process lifetime. Each hit avoids the mutex and hash lookup on every
  * guest basic-block transition. */
-constexpr size_t kJitFastSlots = 1u << 16;
+constexpr size_t kJitFastSlots = PPU_JIT_FAST_SLOTS;
 static const JitEntry* s_jit_fast[kJitFastSlots];
 static inline size_t jit_fast_slot(uint32_t pc)
 {
@@ -476,6 +481,9 @@ void run_from_pc(ppu_context* ctx, uint32_t code)
                             if (s_jit_fetch_warned.compare_exchange_strong(expected, true))
                                 fprintf(stderr, "[ppu-jit] compile failed at pc=0x%08X: %s\n", pc, err);
                         }
+                        e.chain.chain_fn = (uint64_t)(uintptr_t)e.block.chain_fn;
+                        e.chain.pc = pc;
+                        e.chain.reserved = 0;
                         it = s_jit_cache.emplace(pc, e).first;
                     }
                     ep = &it->second;
@@ -483,6 +491,7 @@ void run_from_pc(ppu_context* ctx, uint32_t code)
                     failed = ep->failed;
                 }
                 __atomic_store_n(&s_jit_fast[fslot], ep, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_ppu_jit_chain[fslot], &ep->chain, __ATOMIC_RELEASE);
             }
             if (!failed && block.fn) {
                 if (prof_on) { ppu_prof_inc(&s_prof_blocks); ppu_prof_hot(pc); }

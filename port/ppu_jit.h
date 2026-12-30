@@ -21,8 +21,20 @@ enum PpuJitStatus {
     PPU_JIT_UNSUPPORTED = 2,
 };
 
+#define PPU_JIT_FAST_SLOTS (1u << 16)
+
+/* Immutable chaining entry published in g_ppu_jit_chain; JIT exits load it
+ * with a single release-published pointer and tail-jump straight into the
+ * target block body (skipping that block's prologue/frame). */
+struct PpuJitChainEntry {
+    uint64_t chain_fn;   /* offset 0 */
+    uint32_t pc;         /* offset 8 */
+    uint32_t reserved;   /* offset 12 */
+};
+
 struct PpuJitBlock {
     uint32_t (*fn)(PpuState*) = nullptr;
+    uint32_t (*chain_fn)(PpuState*) = nullptr;
     uint32_t start_pc = 0;
     uint32_t insn_count = 0;
     uint32_t code_size = 0;
@@ -33,6 +45,8 @@ typedef bool (*PpuJitFetchFn)(void* user, uint32_t pc, uint32_t* out);
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+extern const PpuJitChainEntry* g_ppu_jit_chain[PPU_JIT_FAST_SLOTS];
 
 bool dcps3_ppu_jit_supported(void);
 bool dcps3_ppu_jit_enabled(void);

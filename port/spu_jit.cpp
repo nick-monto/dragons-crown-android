@@ -33,6 +33,12 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 
 namespace {
 
+alignas(16) static const uint8_t kSpuIota[16] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+};
+/* cbd/chd/cwd/cdd patterns for positions 0..15, filled in init_op_tables(). */
+alignas(16) static uint8_t s_ctl_tables[4][16][16];
+
 /* ---- JIT ABI ----------------------------------------------------------- */
 struct SpuV2 {
     uint64_t lo, hi;
@@ -247,6 +253,16 @@ static void init_op_tables()
     set(SPU_hgti, jit_hgti, AP_A_IMM, DP_NONE);
     set(SPU_hlgt, jit_hlgt, AP_AB, DP_NONE);
     set(SPU_hlgti, jit_hlgti, AP_A_IMM, DP_NONE);
+    for (int pos = 0; pos < 16; ++pos) {
+        const u128 v0 = spu_cbd_pos(pos);
+        const u128 v1 = spu_chd_pos(pos);
+        const u128 v2 = spu_cwd_pos(pos);
+        const u128 v3 = spu_cdd_pos(pos);
+        memcpy(&s_ctl_tables[0][pos][0], &v0, 16);
+        memcpy(&s_ctl_tables[1][pos][0], &v1, 16);
+        memcpy(&s_ctl_tables[2][pos][0], &v2, 16);
+        memcpy(&s_ctl_tables[3][pos][0], &v3, 16);
+    }
     for (int i = 0; i < SPU_OP_COUNT; ++i) g_fn_table[i] = g_defs[i].fn;
 }
 
@@ -306,6 +322,7 @@ enum { JIT_CONTINUE = 0, JIT_STOPPED = 1 };
 
 const uint32_t kGprOff = (uint32_t)offsetof(spu_context, gpr);
 const uint32_t kPcOff = (uint32_t)offsetof(spu_context, pc);
+const uint32_t kStatusOff = (uint32_t)offsetof(spu_context, status);
 static_assert(offsetof(spu_context, status) == offsetof(spu_context, pc) + 4,
               "spu_context status follows pc");
 static_assert(offsetof(spu_context, stop_code) == offsetof(spu_context, pc) + 8,
@@ -319,18 +336,500 @@ static void emit_add_const(A64Builder& b, int rd, int rn, uint32_t off)
     b.add_reg(true, rd, rn, 9);
 }
 
+constexpr uint32_t kSpuLocalLoopBudget = 256;
+/* Inline helpers for the SPU JIT. GPR values live in ctx->gpr[r] as host-LE
+ * u128 words; NEON loads/stores use q0-q7 as scratch and preserve SPU's lane
+ * semantics exactly. LS accesses bypass the helper's diagnostic gates; the JIT
+ * is disabled whenever any SPU_LS_WATCH/SMC/PROBE diagnostic is configured
+ * (dcps3_spu_jit_enabled), so these are the same gates the helper would see. */
+static void emit_vec_const(A64Builder& b, int vd, uint32_t v, int esize)
+{
+    b.mov_imm32(9, v);
+    b.neon_dup(vd, 9, esize);
+}
+
+static void emit_gpr_load(A64Builder& b, int vd, uint32_t reg)
+{
+    b.add_imm(true, 9, 20, (uint16_t)(reg * 16u));
+    b.ldr_q(vd, 9, 0);
+}
+
+static void emit_gpr_store(A64Builder& b, int vd, uint32_t reg)
+{
+    b.add_imm(true, 9, 20, (uint16_t)(reg * 16u));
+    b.str_q(vd, 9, 0);
+}
+
+static void emit_add_imm_words(A64Builder& b, int rd, int rn, int32_t imm)
+{
+    if (imm == 0) return;
+    const uint32_t u = (uint32_t)imm;
+    if (imm > 0 && imm <= 0xfff) {
+        b.add_imm(false, rd, rn, (uint16_t)imm);
+    } else if (imm < 0 && -imm <= 0xfff) {
+        b.sub_imm(false, rd, rn, (uint16_t)(-imm));
+    } else {
+        b.mov_imm32(11, u);
+        b.add_reg(false, rd, rn, 11);
+    }
+}
+
+/* Compute the masked LS address for a load/store into x9. */
+static void emit_ls_addr_imm(A64Builder& b, uint32_t ra, int32_t imm)
+{
+    b.ldr_uoff(false, 9, 20, ra * 16u);
+    emit_add_imm_words(b, 9, 9, imm);
+    b.mov_imm32(10, 0x3FFF0u);
+    b.and_reg(false, 9, 9, 10);
+    b.add_reg(true, 9, 21, 9);
+}
+
+static void emit_ls_addr_reg(A64Builder& b, uint32_t ra, uint32_t rb)
+{
+    b.ldr_uoff(false, 9, 20, ra * 16u);
+    b.ldr_uoff(false, 10, 20, rb * 16u);
+    b.add_reg(false, 9, 9, 10);
+    b.mov_imm32(10, 0x3FFF0u);
+    b.and_reg(false, 9, 9, 10);
+    b.add_reg(true, 9, 21, 9);
+}
+
+static void emit_ls_addr_abs(A64Builder& b, uint32_t ls)
+{
+    b.mov_imm32(9, ls & 0x3FFF0u);
+    b.add_reg(true, 9, 21, 9);
+}
+
+static void emit_shift_zero(A64Builder& b, uint32_t rt, bool half)
+{
+    b.mov_imm32(9, 0);
+    b.neon_dup(0, 9, half ? 1 : 2);
+    emit_gpr_store(b, 0, rt);
+}
+
+static void emit_spu_iota(A64Builder& b, int vd)
+{
+    b.mov_imm64(9, (uint64_t)(uintptr_t)kSpuIota);
+    b.ldr_q(vd, 9, 0);
+}
+
+/* Byte permute from SPU-order indices in `idx`, matching spu__perm. */
+static void emit_spu_perm(A64Builder& b, int src, int idx, int dst)
+{
+    b.neon_rev32(idx, idx);
+    emit_vec_const(b, 5, 3, 0);
+    b.neon_eor(idx, idx, 5);
+    b.neon_tbl1(dst, src, idx);
+}
+
+static void emit_spu_qbyte_shift(A64Builder& b, const Decoded& d, bool rot,
+                                 bool bi, bool immediate)
+{
+    emit_gpr_load(b, 0, d.ra);
+    emit_spu_iota(b, 1);
+    if (immediate) {
+        const uint32_t sh = (uint32_t)d.imm & 0x1Fu;
+        if (sh) {
+            emit_vec_const(b, 2, sh, 0);
+            b.neon_add(1, 1, 2, 0);
+        }
+    } else {
+        b.ldr_uoff(false, 9, 20, d.rb * 16u);
+        if (bi) b.lsr_imm(false, 9, 9, 3);
+        b.mov_imm32(10, 0x1Fu);
+        b.and_reg(false, 9, 9, 10);
+        b.neon_dup(2, 9, 0);
+        b.neon_add(1, 1, 2, 0);
+    }
+    if (rot) {
+        emit_vec_const(b, 3, 0x0Fu, 0);
+        b.neon_and(1, 1, 3);
+    }
+    emit_spu_perm(b, 0, 1, 0);
+    emit_gpr_store(b, 0, d.rt);
+}
+
+static void emit_ctl_lookup(A64Builder& b, int kind, uint32_t rdst)
+{
+    b.mov_imm32(10, 0x0Fu);
+    b.and_reg(false, 9, 9, 10);
+    b.lsl_imm(true, 9, 9, 4);
+    b.mov_imm64(10, (uint64_t)(uintptr_t)&s_ctl_tables[kind][0][0]);
+    b.add_reg(true, 9, 10, 9);
+    b.ldr_q(0, 9, 0);
+    emit_gpr_store(b, 0, rdst);
+}
+
+/* Return true when the op was emitted inline. */
+static bool emit_inline_common(A64Builder& b, const Decoded& d)
+{
+    switch (d.op) {
+    case SPU_il:
+    case SPU_ilhu:
+    case SPU_ila: {
+        uint32_t v = (uint32_t)d.imm;
+        if (d.op == SPU_ila) v &= 0x3FFFFu;
+        else if (d.op == SPU_ilhu) v = (v & 0xFFFFu) << 16;
+        emit_vec_const(b, 0, v, 2);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_ilh: {
+        emit_vec_const(b, 0, (uint32_t)d.imm & 0xFFFFu, 1);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+
+    /* Binary lane arithmetic. */
+    case SPU_a: case SPU_sf: case SPU_ah: case SPU_sfh: {
+        const int esize = (d.op == SPU_ah || d.op == SPU_sfh) ? 1 : 2;
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        if (d.op == SPU_a || d.op == SPU_ah) b.neon_add(0, 0, 1, esize);
+        else b.neon_sub(0, 1, 0, esize);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_ai: case SPU_sfi: case SPU_ahi: case SPU_sfhi: {
+        const int esize = (d.op == SPU_ahi || d.op == SPU_sfhi) ? 1 : 2;
+        emit_gpr_load(b, 0, d.ra);
+        emit_vec_const(b, 1, (uint32_t)d.imm, esize);
+        if (d.op == SPU_ai || d.op == SPU_ahi) b.neon_add(0, 0, 1, esize);
+        else b.neon_sub(0, 1, 0, esize);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_iohl:
+    case SPU_andi: case SPU_ori: case SPU_xori: {
+        uint32_t v = (d.op == SPU_iohl) ? ((uint32_t)d.imm & 0xFFFFu) : (uint32_t)d.imm;
+        const uint32_t src = (d.op == SPU_iohl) ? d.rt : d.ra;
+        emit_gpr_load(b, 0, src);
+        emit_vec_const(b, 1, v, 2);
+        if (d.op == SPU_andi) b.neon_and(0, 0, 1);
+        else if (d.op == SPU_xori) b.neon_eor(0, 0, 1);
+        else b.neon_orr(0, 0, 1);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_andbi: case SPU_orbi: case SPU_xorbi:
+    case SPU_andhi: case SPU_orhi: case SPU_xorhi: {
+        const bool half = (d.op == SPU_andhi || d.op == SPU_orhi || d.op == SPU_xorhi);
+        emit_gpr_load(b, 0, d.ra);
+        emit_vec_const(b, 1, (uint32_t)d.imm & (half ? 0xFFFFu : 0xFFu), half ? 1 : 0);
+        if (d.op == SPU_andbi || d.op == SPU_andhi) b.neon_and(0, 0, 1);
+        else if (d.op == SPU_xorbi || d.op == SPU_xorhi) b.neon_eor(0, 0, 1);
+        else b.neon_orr(0, 0, 1);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_and: case SPU_or: case SPU_xor: case SPU_nand:
+    case SPU_nor: case SPU_andc: case SPU_orc: case SPU_eqv: {
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        switch (d.op) {
+        case SPU_and: b.neon_and(0, 0, 1); break;
+        case SPU_or: b.neon_orr(0, 0, 1); break;
+        case SPU_xor: b.neon_eor(0, 0, 1); break;
+        case SPU_nand: b.neon_and(0, 0, 1); b.neon_mvn(0, 0); break;
+        case SPU_nor: b.neon_orr(0, 0, 1); b.neon_mvn(0, 0); break;
+        case SPU_andc: b.neon_bic(0, 0, 1); break;
+        case SPU_orc: b.neon_orn(0, 0, 1); break;
+        case SPU_eqv: b.neon_eor(0, 0, 1); b.neon_mvn(0, 0); break;
+        default: break;
+        }
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+
+    /* Comparisons. */
+    case SPU_ceq: case SPU_ceqh: case SPU_ceqb:
+    case SPU_cgt: case SPU_cgth: case SPU_cgtb:
+    case SPU_clgt: case SPU_clgth: case SPU_clgtb: {
+        int esize = (d.op == SPU_ceq || d.op == SPU_cgt || d.op == SPU_clgt) ? 2 :
+                    (d.op == SPU_ceqh || d.op == SPU_cgth || d.op == SPU_clgth) ? 1 : 0;
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        if (d.op == SPU_ceq || d.op == SPU_ceqh || d.op == SPU_ceqb) b.neon_cmeq(0, 0, 1, esize);
+        else if (d.op == SPU_cgt || d.op == SPU_cgth || d.op == SPU_cgtb) b.neon_cmgt(0, 0, 1, esize);
+        else b.neon_cmhi(0, 0, 1, esize);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_ceqi: case SPU_cgti: case SPU_clgti:
+    case SPU_ceqhi: case SPU_cgthi: case SPU_clgthi:
+    case SPU_ceqbi: case SPU_cgtbi: case SPU_clgtbi: {
+        const bool is32 = (d.op == SPU_ceqi || d.op == SPU_cgti || d.op == SPU_clgti);
+        const bool is16 = (d.op == SPU_ceqhi || d.op == SPU_cgthi || d.op == SPU_clgthi);
+        const int esize = is32 ? 2 : (is16 ? 1 : 0);
+        emit_gpr_load(b, 0, d.ra);
+        emit_vec_const(b, 1, (uint32_t)d.imm & (is32 ? 0xFFFFFFFFu : is16 ? 0xFFFFu : 0xFFu), esize);
+        if (d.op == SPU_ceqi || d.op == SPU_ceqhi || d.op == SPU_ceqbi) b.neon_cmeq(0, 0, 1, esize);
+        else if (d.op == SPU_cgti || d.op == SPU_cgthi || d.op == SPU_cgtbi) b.neon_cmgt(0, 0, 1, esize);
+        else b.neon_cmhi(0, 0, 1, esize);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    /* Quadword byte shifts and rotates. */
+    case SPU_rotqby: case SPU_shlqby:
+        emit_spu_qbyte_shift(b, d, d.op == SPU_rotqby, false, false);
+        return true;
+    case SPU_rotqbybi: case SPU_shlqbybi:
+        emit_spu_qbyte_shift(b, d, d.op == SPU_rotqbybi, true, false);
+        return true;
+    case SPU_rotqbyi: case SPU_shlqbyi:
+        emit_spu_qbyte_shift(b, d, d.op == SPU_rotqbyi, false, true);
+        return true;
+    case SPU_rotqmby: case SPU_rotqmbybi: {
+        /* right shift by (0 - b) & 0x1F bytes; no final 0..15 mask. */
+        emit_gpr_load(b, 0, d.ra);
+        emit_spu_iota(b, 1);
+        b.ldr_uoff(false, 9, 20, d.rb * 16u);
+        if (d.op == SPU_rotqmbybi) b.lsr_imm(false, 9, 9, 3);
+        b.mov_imm32(10, 0x1Fu);
+        b.and_reg(false, 9, 9, 10);
+        b.mov_imm32(10, 0u);
+        b.sub_reg(false, 9, 10, 9);
+        b.mov_imm32(10, 0x1Fu);
+        b.and_reg(false, 9, 9, 10);
+        b.neon_dup(2, 9, 0);
+        b.neon_sub(1, 1, 2, 0);
+        emit_spu_perm(b, 0, 1, 0);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_rotqmbyi: {
+        emit_gpr_load(b, 0, d.ra);
+        emit_spu_iota(b, 1);
+        uint32_t sh = (0u - ((uint32_t)d.imm & 0x1Fu)) & 0x1Fu;
+        if (sh) {
+            emit_vec_const(b, 2, sh, 0);
+            b.neon_sub(1, 1, 2, 0);
+        }
+        emit_spu_perm(b, 0, 1, 0);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+
+    case SPU_shufb: {
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        emit_gpr_load(b, 2, d.rt);      /* RRR third source */
+        b.neon_rev32(0, 0);
+        b.neon_rev32(1, 1);
+        b.neon_rev32(2, 2);
+        emit_vec_const(b, 3, 0x1Fu, 0);
+        b.neon_and(4, 2, 3);
+        b.neon_tbl2(4, 0, 4);           /* r = tbl({a,b}, c & 0x1f) */
+        emit_vec_const(b, 5, 0x80u, 0);
+        b.neon_and(6, 2, 5);
+        b.neon_cmeq(5, 6, 5, 0);        /* m80 */
+        emit_vec_const(b, 6, 0xC0u, 0);
+        b.neon_and(7, 2, 6);
+        b.neon_cmeq(6, 7, 6, 0);        /* mC0 */
+        emit_vec_const(b, 7, 0xE0u, 0);
+        b.neon_and(1, 2, 7);
+        b.neon_cmeq(7, 1, 7, 0);        /* mE0 */
+        emit_vec_const(b, 1, 0x80u, 0);
+        b.neon_and(1, 1, 7);            /* mE0 & 0x80 */
+        b.neon_bic(6, 6, 7);            /* mC0 & ~mE0 */
+        b.neon_orr(6, 1, 6);            /* special */
+        b.neon_bic(1, 4, 5);            /* r & ~m80 */
+        b.neon_and(5, 5, 6);            /* m80 & special */
+        b.neon_orr(4, 1, 5);
+        b.neon_rev32(4, 4);
+        emit_gpr_store(b, 4, d.rc);
+        return true;
+    }
+
+    case SPU_selb: {
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        emit_gpr_load(b, 2, d.rt);   /* RRR third source is rt; dest is rc */
+        b.neon_bic(3, 0, 2);         /* a & ~c */
+        b.neon_and(4, 1, 2);         /* b & c  */
+        b.neon_orr(0, 3, 4);
+        emit_gpr_store(b, 0, d.rc);
+        return true;
+    }
+
+    /* Immediate shifts/rotates. */
+    case SPU_shli: case SPU_shlhi: {
+        const bool half = (d.op == SPU_shlhi);
+        const uint32_t sh = (uint32_t)d.imm & (half ? 0x1Fu : 0x3Fu);
+        if (sh > (half ? 15u : 31u)) { emit_shift_zero(b, d.rt, half); return true; }
+        emit_gpr_load(b, 0, d.ra);
+        if (sh) {
+            emit_vec_const(b, 1, sh, half ? 1 : 2);
+            b.neon_ushl(0, 0, 1, half ? 1 : 2);
+        }
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_roti: case SPU_rothi: {
+        const bool half = (d.op == SPU_rothi);
+        const uint32_t sh = (uint32_t)d.imm & (half ? 0xFu : 0x1Fu);
+        emit_gpr_load(b, 0, d.ra);
+        if (sh) {
+            emit_vec_const(b, 1, sh, half ? 1 : 2);
+            b.neon_ushl(2, 0, 1, half ? 1 : 2);
+            emit_vec_const(b, 1, (uint32_t)((int32_t)sh - (int32_t)(half ? 16 : 32)), half ? 1 : 2);
+            b.neon_ushl(1, 0, 1, half ? 1 : 2);
+            b.neon_orr(0, 2, 1);
+        }
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_rotmi: case SPU_rothmi:
+    case SPU_rotmai: case SPU_rotmahi: {
+        const bool half = (d.op == SPU_rothmi || d.op == SPU_rotmahi);
+        const bool arith = (d.op == SPU_rotmai || d.op == SPU_rotmahi);
+        const uint32_t sh = (0u - (uint32_t)d.imm) & (half ? 0x1Fu : 0x3Fu);
+        if (sh > (half ? 15u : 31u)) {
+            if (!arith) { emit_shift_zero(b, d.rt, half); return true; }
+            /* arithmetic right by more than the lane width: replicate sign */
+            emit_gpr_load(b, 0, d.ra);
+            emit_vec_const(b, 1, (uint32_t)(int32_t)(-(int32_t)(half ? 16 : 32)), half ? 1 : 2);
+            b.neon_sshl(0, 0, 1, half ? 1 : 2);
+            emit_gpr_store(b, 0, d.rt);
+            return true;
+        }
+        emit_gpr_load(b, 0, d.ra);
+        if (sh) {
+            emit_vec_const(b, 1, (uint32_t)(-(int32_t)sh), half ? 1 : 2);
+            if (arith) b.neon_sshl(0, 0, 1, half ? 1 : 2);
+            else b.neon_ushl(0, 0, 1, half ? 1 : 2);
+        }
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+
+    /* Variable per-lane shifts and rotates. */
+    case SPU_shl: case SPU_shlh: {
+        const bool half = (d.op == SPU_shlh);
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        emit_vec_const(b, 2, half ? 0x1Fu : 0x3Fu, half ? 1 : 2);
+        b.neon_and(1, 1, 2);
+        b.neon_ushl(0, 0, 1, half ? 1 : 2);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_rot: case SPU_roth: {
+        const bool half = (d.op == SPU_roth);
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        emit_vec_const(b, 2, half ? 0x0Fu : 0x1Fu, half ? 1 : 2);
+        b.neon_and(1, 1, 2);
+        emit_vec_const(b, 2, half ? 16u : 32u, half ? 1 : 2);
+        b.neon_sub(2, 1, 2, half ? 1 : 2);
+        b.neon_ushl(3, 0, 1, half ? 1 : 2);
+        b.neon_ushl(4, 0, 2, half ? 1 : 2);
+        b.neon_orr(0, 3, 4);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_rotm: case SPU_rotma: case SPU_rothm: case SPU_rotmah: {
+        const bool half = (d.op == SPU_rothm || d.op == SPU_rotmah);
+        const bool arith = (d.op == SPU_rotma || d.op == SPU_rotmah);
+        const int esize = half ? 1 : 2;
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        emit_vec_const(b, 2, 0u, esize);
+        b.neon_sub(1, 2, 1, esize);                 /* -b */
+        emit_vec_const(b, 2, half ? 0x1Fu : 0x3Fu, esize);
+        b.neon_and(1, 1, 2);
+        emit_vec_const(b, 2, 0u, esize);
+        b.neon_sub(1, 2, 1, esize);                 /* -((-b)&mask) */
+        if (arith) b.neon_sshl(0, 0, 1, esize);
+        else b.neon_ushl(0, 0, 1, esize);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+
+    /* Generate-control patterns cbd/chd/cwd/cdd (immediate index) and
+     * cbx/chx/cwx/cdx (register index). */
+    case SPU_cbd: case SPU_chd: case SPU_cwd: case SPU_cdd: {
+        int kind = (d.op == SPU_cbd) ? 0 : (d.op == SPU_chd) ? 1 : (d.op == SPU_cwd) ? 2 : 3;
+        b.ldr_uoff(false, 9, 20, d.ra * 16u);
+        emit_add_imm_words(b, 9, 9, d.imm);
+        emit_ctl_lookup(b, kind, d.rt);
+        return true;
+    }
+    case SPU_cbx: case SPU_chx: case SPU_cwx: case SPU_cdx: {
+        int kind = (d.op == SPU_cbx) ? 0 : (d.op == SPU_chx) ? 1 : (d.op == SPU_cwx) ? 2 : 3;
+        b.ldr_uoff(false, 9, 20, d.ra * 16u);
+        b.ldr_uoff(false, 10, 20, d.rb * 16u);
+        b.add_reg(false, 9, 9, 10);
+        emit_ctl_lookup(b, kind, d.rt);
+        return true;
+    }
+
+    /* Local-store loads and stores: direct 16-byte SPU LS access. */
+    case SPU_lqd: {
+        emit_ls_addr_imm(b, d.ra, d.imm);
+        b.ldr_q(0, 9, 0);
+        b.neon_rev32(0, 0);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_lqx: {
+        emit_ls_addr_reg(b, d.ra, d.rb);
+        b.ldr_q(0, 9, 0);
+        b.neon_rev32(0, 0);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_lqa: case SPU_lqr: {
+        emit_ls_addr_abs(b, d.tgt);
+        b.ldr_q(0, 9, 0);
+        b.neon_rev32(0, 0);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_stqd: {
+        emit_gpr_load(b, 0, d.rt);
+        b.neon_rev32(0, 0);
+        emit_ls_addr_imm(b, d.ra, d.imm);
+        b.str_q(0, 9, 0);
+        return true;
+    }
+    case SPU_stqx: {
+        emit_gpr_load(b, 0, d.rt);
+        b.neon_rev32(0, 0);
+        emit_ls_addr_reg(b, d.ra, d.rb);
+        b.str_q(0, 9, 0);
+        return true;
+    }
+    case SPU_stqa: case SPU_stqr: {
+        emit_gpr_load(b, 0, d.rt);
+        b.neon_rev32(0, 0);
+        emit_ls_addr_abs(b, d.tgt);
+        b.str_q(0, 9, 0);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+
 static void emit_prologue(A64Builder& b)
 {
-    b.sub_imm(true, 31, 31, 48);
+    b.sub_imm(true, 31, 31, 64);
     b.str_uoff(true, 30, 31, 0);
     b.str_uoff(true, 19, 31, 8);
     b.str_uoff(true, 20, 31, 16);
     b.str_uoff(true, 22, 31, 24);
     b.str_uoff(true, 23, 31, 32);
+    b.str_uoff(true, 24, 31, 40);
+    b.str_uoff(true, 21, 31, 48);
+    b.mov_imm32(24, kSpuLocalLoopBudget);   /* x24 = local-loop budget */
     b.mov_reg(19, 0);                       /* x19 = spu_context* */
     emit_add_const(b, 20, 19, kGprOff);     /* x20 = ctx->gpr */
     emit_add_const(b, 23, 19, kPcOff);      /* x23 = &ctx->pc */
     b.mov_imm64(22, (uint64_t)(uintptr_t)&g_fn_table[0]);
+    emit_add_const(b, 9, 19, (uint32_t)offsetof(spu_context, ls));
+    b.ldr_uoff(true, 21, 9, 0);             /* x21 = ctx->ls */
 }
 
 static void emit_epilogue(A64Builder& b)
@@ -340,7 +839,9 @@ static void emit_epilogue(A64Builder& b)
     b.ldr_uoff(true, 20, 31, 16);
     b.ldr_uoff(true, 22, 31, 24);
     b.ldr_uoff(true, 23, 31, 32);
-    b.add_imm(true, 31, 31, 48);
+    b.ldr_uoff(true, 24, 31, 40);
+    b.ldr_uoff(true, 21, 31, 48);
+    b.add_imm(true, 31, 31, 64);
     b.ret();
 }
 
@@ -369,6 +870,43 @@ static void emit_exit_stop(A64Builder& b, uint32_t pc, uint32_t stop_code, uint3
     b.str_uoff(false, 10, 23, 4);
     b.mov_imm32(0, JIT_STOPPED);
     emit_epilogue(b);
+}
+
+/* Local backward branches are compiled inside one JIT block; the x24
+ * budget returns to the dispatcher periodically for status/job-return
+ * checks, just as the PPU JIT's x23 budget does. */
+struct SpuLoopLabels {
+    uint32_t pc[64];
+    size_t pos[64];
+    int n = 0;
+    void add(uint32_t p, size_t o)
+    {
+        if (n < 64) { pc[n] = p; pos[n] = o; n++; }
+    }
+    bool find(uint32_t p, size_t* out) const
+    {
+        for (int i = n - 1; i >= 0; --i) {
+            if (pc[i] == p) { *out = pos[i]; return true; }
+        }
+        return false;
+    }
+};
+
+static void emit_local_loop_branch(A64Builder& b, uint32_t target, size_t target_pos)
+{
+    b.mov_imm32(10, 1);
+    b.subs_reg(true, 24, 24, 10);
+    const size_t exhausted = b.cbz_placeholder(true, 24, false);
+    emit_add_const(b, 11, 19, kStatusOff);
+    b.ldr_uoff(false, 10, 11, 0);
+    b.movz(11, 1, 0, false);
+    b.and_reg(false, 10, 10, 11);
+    const size_t not_running = b.cbz_placeholder(false, 10, false);
+    const size_t loop = b.b_placeholder();
+    b.patch_cbz(exhausted, b.pos());
+    b.patch_cbz(not_running, b.pos());
+    emit_exit_continue_imm(b, target);
+    b.patch_b(loop, target_pos);
 }
 
 static void emit_store_link(A64Builder& b, uint32_t rt, uint32_t link)
@@ -450,8 +988,10 @@ static bool op_supported(const Decoded& d)
     }
 }
 
-static bool emit_instruction(A64Builder& b, const Decoded& d, uint32_t pc, uint32_t next)
+static bool emit_instruction(A64Builder& b, const Decoded& d, uint32_t pc, uint32_t next,
+                              const SpuLoopLabels* labels)
 {
+    if (emit_inline_common(b, d)) return false;
     switch (d.op) {
     case SPU_nop: case SPU_lnop: case SPU_sync: case SPU_dsync:
     case SPU_hbr: case SPU_hbra: case SPU_hbrr: case SPU_mtspr:
@@ -464,13 +1004,25 @@ static bool emit_instruction(A64Builder& b, const Decoded& d, uint32_t pc, uint3
         return true;
     }
 
-    case SPU_br: case SPU_bra:
+    case SPU_br: case SPU_bra: {
+        size_t target_pos;
+        if (labels && d.tgt < pc && labels->find(d.tgt, &target_pos)) {
+            emit_local_loop_branch(b, d.tgt, target_pos);
+            return true;
+        }
         emit_exit_continue_imm(b, d.tgt);
         return true;
-    case SPU_brsl: case SPU_brasl:
+    }
+    case SPU_brsl: case SPU_brasl: {
         emit_store_link(b, d.rt, next);
+        size_t target_pos;
+        if (labels && d.tgt < pc && labels->find(d.tgt, &target_pos)) {
+            emit_local_loop_branch(b, d.tgt, target_pos);
+            return true;
+        }
         emit_exit_continue_imm(b, d.tgt);
         return true;
+    }
     case SPU_brz: case SPU_brnz: case SPU_brhz: case SPU_brhnz: {
         const bool half = (d.op == SPU_brhz || d.op == SPU_brhnz);
         if (half) b.ldrh_uoff(9, 20, d.rt * 16u);
@@ -479,6 +1031,12 @@ static bool emit_instruction(A64Builder& b, const Decoded& d, uint32_t pc, uint3
          * a zero condition means not taken. Jump over the taken exit. */
         const bool nonzero_is_not_taken = (d.op == SPU_brz || d.op == SPU_brhz);
         const size_t to_next = b.cbz_placeholder(false, 9, nonzero_is_not_taken);
+        size_t target_pos;
+        if (labels && d.tgt < pc && labels->find(d.tgt, &target_pos)) {
+            emit_local_loop_branch(b, d.tgt, target_pos);
+            b.patch_cbz(to_next, b.pos());
+            return false;
+        }
         emit_exit_continue_imm(b, d.tgt);
         b.patch_cbz(to_next, b.pos());
         emit_exit_continue_imm(b, next);
@@ -611,6 +1169,7 @@ static bool compile_block(const SpuImage& img, uint32_t start_pc,
     uint32_t pc = start_pc;
     uint32_t count = 0;
     bool ended = false;
+    SpuLoopLabels labels;
     while (count < kMaxBlockInsns) {
         uint32_t raw = 0;
         if (!fetch_word(img, pc, &raw)) {
@@ -628,7 +1187,8 @@ static bool compile_block(const SpuImage& img, uint32_t start_pc,
             break;
         }
         const uint32_t next = (pc + 4u) & 0x3FFFCu;
-        const bool stop = emit_instruction(b, d, pc, next);
+        labels.add(pc, b.pos());
+        const bool stop = emit_instruction(b, d, pc, next, &labels);
         count++;
         if (stop) { ended = true; break; }
         pc = next;
