@@ -2346,7 +2346,7 @@ index 75570f5..d011676 100644
  
  /* ---------------------------------------------------------------------------
 diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
-index 382b3fe..eeec6b4 100644
+index 382b3fe..a5306de 100644
 --- a/libs/system/cellSaveData.c
 +++ b/libs/system/cellSaveData.c
 @@ -950,6 +950,8 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
@@ -2358,7 +2358,44 @@ index 382b3fe..eeec6b4 100644
  
      CellSaveDataStatGet statGet;
      memset(&statGet, 0, sizeof(statGet));
-@@ -1718,3 +1720,9 @@ s32 cellSaveDataUserAutoLoad(u32 version, u32 userId, const char* dirName,
+@@ -1380,18 +1382,11 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
+      * Stopping after funcStat (OK_NEXT) left a title with a save on disk
+      * waiting for its data forever -- GH3's second boot sat on "Checking HDD".
+      *
+-     * flОw first-boot: its funcStat returns ERR_NODATA on a new profile
+-     * (isNewData=1). The callback already ran and told the game "no save",
+-     * so report AutoLoad as CELL_OK -- an ERROR return leaves the title
+-     * parked in MODE_AUTO_LOAD (no app loop, no flips).
+-     * Per the SDK the correct return here is CELL_SAVEDATA_ERROR_NODATA,
+-     * and a real title handles it; that flОw does not is a bug somewhere in
+-     * its MODE_AUTO_LOAD state machine we have not tracked down. Keep the
+-     * compat return until that is understood -- it was dropped once already
+-     * in the fold merge and cost a boot regression. */
+-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+-    s32 result = r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+-    printf("[cellSaveData] AutoLoad2 result=0x%08x (operation=0x%08x)\n", (unsigned)result, (unsigned)r);
++     * Return the real NODATA result on a fresh profile. Masking it to CELL_OK
++     * makes titles such as Dragon's Crown treat an uninitialized save buffer as
++     * loaded and display all three save slots as corrupted. */
++    s32 result = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
++    printf("[cellSaveData] AutoLoad2 result=0x%08x\n", (unsigned)result);
+     return result;
+ }
+ 
+@@ -1509,10 +1504,8 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
+     if (!dirName || !setBuf || !funcStat)
+         return CELL_SAVEDATA_ERROR_PARAM;
+ 
+-    /* Same as cellSaveDataAutoLoad2 above, including flОw's first-boot compat
+-     * return (it calls this old non-_2 variant). */
+-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
++    /* Same as cellSaveDataAutoLoad2 above: preserve NODATA for fresh saves. */
++    return savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+ }
+ 
+ s32 cellSaveDataDelete(u32 version, const char* dirName,
+@@ -1718,3 +1711,9 @@ s32 cellSaveDataUserAutoLoad(u32 version, u32 userId, const char* dirName,
      return cellSaveDataAutoLoad(version, dirName, errDialog, setBuf,
                                  funcStat, funcFile, container, NULL);
  }
