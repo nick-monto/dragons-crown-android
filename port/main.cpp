@@ -426,9 +426,6 @@ static void watchdog_dump(const char* why, uint64_t uptime_ms, uint64_t stall_ms
 
 static void* watchdog_thread(void*)
 {
-    const char* env = getenv("PS3_WATCHDOG");
-    if (env && (!strcmp(env, "0") || !strcmp(env, "off"))) return nullptr;
-
     unsigned stall_ms = 15000;
     if (const char* e = getenv("PS3_WATCHDOG_STALL_MS")) {
         const long v = atol(e);
@@ -479,6 +476,8 @@ static void* watchdog_thread(void*)
 
 static void watchdog_start(void)
 {
+    const char* env = getenv("PS3_WATCHDOG");
+    if (!env || !*env || !strcmp(env, "0") || !strcmp(env, "off")) return;
     pthread_t th;
     if (pthread_create(&th, nullptr, watchdog_thread, nullptr) == 0)
         pthread_detach(th);

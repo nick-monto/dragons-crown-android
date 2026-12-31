@@ -92,7 +92,10 @@ jobs:
           KEYSTORE_B64: ${{ secrets.DCP3_KEYSTORE_B64 }}
         run: |
           set -euo pipefail
-          test -n "$KEYSTORE_B64" || { echo "DCP3_KEYSTORE_B64 secret is empty" >&2; exit 1; }
+          test -n "$KEYSTORE_B64" || {
+            echo "DCP3_KEYSTORE_B64 secret is empty; configure it as an Environment secret on the 'release' environment (Settings > Environments > release > Environment secrets) or as a repository secret." >&2
+            exit 1
+          }
           umask 077
           ks=$(mktemp "$RUNNER_TEMP/dcps3-release.XXXXXXXX")
           chmod 600 "$ks"
@@ -115,7 +118,10 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          test -n "$DCP3_KS_PASS" || { echo "DCP3_KS_PASS secret is empty" >&2; exit 1; }
+          test -n "$DCP3_KS_PASS" || {
+            echo "DCP3_KS_PASS secret is empty; configure it as an Environment secret on the 'release' environment (Settings > Environments > release > Environment secrets) or as a repository secret." >&2
+            exit 1
+          }
           ./tools/release.sh
 
       - name: Verify release APK has no game data

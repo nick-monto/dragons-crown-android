@@ -61,6 +61,10 @@ if unzip -Z1 "$out/base.apk" | grep -Eiq '(^|/)(EBOOT\.(ELF|BIN)|DRACRO\.CPK|ass
     echo "package: refusing game data in APK (EBOOT, ISO, DRACRO.CPK, or assets/deck present)" >&2
     exit 1
 fi
+if [ "$release" = 1 ] && "$BT/aapt2" dump badging "$out/base.apk" | grep -q 'application-debuggable'; then
+    echo "package: refusing debuggable release APK" >&2
+    exit 1
+fi
 
 echo "package: native libraries"
 "$LLVM/bin/llvm-strip" --strip-unneeded -o "$out/stage/lib/arm64-v8a/libmain.so" "$ABUILD/port/libmain.so"

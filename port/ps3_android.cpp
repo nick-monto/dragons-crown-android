@@ -265,11 +265,11 @@ void ps3_android_setup(int* argc, char*** argv)
     set_default("RSX_FULLSCREEN", "1");
     set_default("SPU_FLOAT_RZ", "1");
     set_default("PAD_NO_KEYBOARD", "1");
+    /* Keep runtime diagnostics opt-in; env.txt overrides these defaults. */
     set_default("PS3_VERBOSE", "0");   /* per-job/per-wait logs are huge on a pipe */
-    /* Profiling adds atomics per JIT block and slow op; keep it opt-in via
-     * env.txt when diagnosing performance rather than paying for it in play. */
     set_default("DCP3_PPU_PROF", "0");
-    set_default("AUDIO_STATUS", "1");
+    set_default("AUDIO_STATUS", "0");
+    set_default("PS3_WATCHDOG", "0");
     /* One guest block per 5.33 ms on the monotonic clock. Queue-only pacing
      * mixes in bursts when the device pulls several blocks at once, which
      * can consume Dragon's Crown's ring while its writer is between calls
