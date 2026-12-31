@@ -55,6 +55,12 @@ jobs:
           test -d "$ndk" || { echo "missing Android NDK at $ndk" >&2; exit 1; }
           echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
 
+      - name: Cache Android dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: deps/android-arm64
+          key: dcps3-android-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build_android_deps.sh') }}
+
       - name: Check release prerequisites
         env:
           GH_TOKEN: ${{ github.token }}
