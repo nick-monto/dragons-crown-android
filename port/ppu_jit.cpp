@@ -27,6 +27,8 @@ int dcps3_ppu_store_conditional64(PpuState*, uint32_t, uint64_t, uint64_t)
     __attribute__((weak));
 void dcps3_ppu_prof_slow(uint16_t op, int is_fp)
     __attribute__((weak));
+void dcps3_ppu_prof_vmx_slow(uint32_t raw, uint32_t ea)
+    __attribute__((weak));
 }
 
 static bool vmx_mem_read(void*, uint32_t ea, void* out, size_t n)
@@ -125,6 +127,12 @@ extern "C" void dcps3_jit_vmx_slow(PpuState* st, uint32_t raw)
     PpuInsn in;
     ppu_decode(raw, 0, &in);
     if (dcps3_ppu_prof_slow) dcps3_ppu_prof_slow((uint16_t)PPU_OP_VMX, 0);
+    if (dcps3_ppu_prof_vmx_slow) {
+        uint32_t ea = 0;
+        if ((raw >> 26) == 31u)
+            ea = (uint32_t)((in.ra ? st->gpr[in.ra] : 0) + st->gpr[in.rb]);
+        dcps3_ppu_prof_vmx_slow(raw, ea);
+    }
     PpuMemory mem;
     mem.read = vmx_mem_read;
     mem.write = vmx_mem_write;
@@ -1370,6 +1378,20 @@ static void emit_vmx_store_vr(A64Builder& b, int q, int vr)
     b.str_q(q, 11, 0);
 }
 
+/* Byte-wise VMX operations (vperm/vsldoi) use guest byte order, not word
+ * lanes, so they must not apply the numeric-lane rev32 conversion. */
+static void emit_vmx_load_vr_raw(A64Builder& b, int q, int vr)
+{
+    b.add_imm(true, 11, 19, (uint16_t)vr_off(vr));
+    b.ldr_q(q, 11, 0);
+}
+
+static void emit_vmx_store_vr_raw(A64Builder& b, int q, int vr)
+{
+    b.add_imm(true, 11, 19, (uint16_t)vr_off(vr));
+    b.str_q(q, 11, 0);
+}
+
 /* Exact NEON lowering of VMX float multiply-add. The runtime slow path is
  * kept for VSCR[NJ], where denormals must be flushed on input and output. */
 static bool emit_vmx_fma(A64Builder& b, const PpuInsn& in, bool nmsub)
@@ -1401,6 +1423,49 @@ static bool emit_vmx_fma(A64Builder& b, const PpuInsn& in, bool nmsub)
     b.neon_bic(1, 1, 3);
     b.neon_orr(1, 1, 5);
     emit_vmx_store_vr(b, 1, in.rd);
+    const size_t skip_slow = b.b_placeholder();
+    const size_t slow_pos = b.pos();
+    b.patch_tbz(nj_slow, slow_pos);
+    emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+    b.patch_b(skip_slow, b.pos());
+    return true;
+}
+
+/* vaddfp/vsubfp with exact VSCR[RJ]/NaN fix-up. VSCR[NJ] uses the existing
+ * slow path so denormal flush semantics stay exact. */
+static bool emit_vmx_addsub(A64Builder& b, const PpuInsn& in, bool sub)
+{
+    b.ldr_uoff(false, 9, 19, kVscrOff);
+    const size_t nj_slow = b.tbz_placeholder(9, 16, true);
+    emit_vmx_load_vr(b, 0, in.ra);
+    emit_vmx_load_vr(b, 1, in.rb);
+    if (sub) b.neon_fsub(2, 0, 1);
+    else b.neon_fadd(2, 0, 1);
+    /* vmx_n_nan2(vmx_n_fix(r), a, b): A NaN, then B NaN, then fixed result. */
+    b.mov_imm32(9, 0x7FFFFFFFu);
+    b.neon_dup(4, 9, 2);
+    b.neon_and(3, 0, 4);
+    b.neon_and(6, 1, 4);
+    b.mov_imm32(9, 0x7F800000u);
+    b.neon_dup(5, 9, 2);
+    b.neon_cmhi(3, 3, 5, 2);
+    b.neon_cmhi(6, 6, 5, 2);
+    b.mov_imm32(9, 0x7FC00000u);
+    b.neon_dup(7, 9, 2);
+    b.neon_and(8, 2, 4);
+    b.neon_cmhi(8, 8, 5, 2);
+    b.neon_bic(2, 2, 8);
+    b.neon_and(9, 8, 7);
+    b.neon_orr(2, 2, 9);
+    b.neon_orr(9, 1, 7);
+    b.neon_bic(2, 2, 6);
+    b.neon_and(9, 9, 6);
+    b.neon_orr(2, 2, 9);
+    b.neon_orr(9, 0, 7);
+    b.neon_bic(2, 2, 3);
+    b.neon_and(9, 9, 3);
+    b.neon_orr(2, 2, 9);
+    emit_vmx_store_vr(b, 2, in.rd);
     const size_t skip_slow = b.b_placeholder();
     const size_t slow_pos = b.pos();
     b.patch_tbz(nj_slow, slow_pos);
@@ -1445,11 +1510,48 @@ bool emit_vmx(A64Builder& b, const PpuInsn& in)
             b.str_q(0, 11, 0);
             return true;
         }
+        if ((raw & 0x3Fu) == 43u) { /* vperm */
+            emit_vmx_load_vr_raw(b, 0, in.ra);
+            emit_vmx_load_vr_raw(b, 1, in.rb);
+            emit_vmx_load_vr_raw(b, 2, in.frc);
+            b.mov_imm32(9, 0x1Fu);
+            b.neon_dup(3, 9, 0);
+            b.neon_and(2, 2, 3);
+            b.neon_tbl2(4, 0, 2);
+            emit_vmx_store_vr_raw(b, 4, in.rd);
+            return true;
+        }
+        if ((raw & 0x3Fu) == 44u) { /* vsldoi */
+            emit_vmx_load_vr_raw(b, 0, in.ra);
+            emit_vmx_load_vr_raw(b, 1, in.rb);
+            b.mov_imm64(12, (uint64_t)(uintptr_t)&kVmxIota[0]);
+            b.ldr_q(2, 12, 0);
+            b.mov_imm32(9, (uint32_t)(in.frc & 15u));
+            b.neon_dup(3, 9, 0);
+            b.neon_add(2, 2, 3, 0);
+            b.neon_tbl2(4, 0, 2);
+            emit_vmx_store_vr_raw(b, 4, in.rd);
+            return true;
+        }
+        if (xo == 10u) return emit_vmx_addsub(b, in, false); /* vaddfp */
+        if (xo == 74u) return emit_vmx_addsub(b, in, true);  /* vsubfp */
         if ((raw & 0x3Fu) == 46u) return emit_vmx_fma(b, in, false);
         if ((raw & 0x3Fu) == 47u) return emit_vmx_fma(b, in, true);
     }
     if (opcd == 31) {
         const uint32_t xo = (raw >> 1) & 0x3ffu;
+        if (xo == 6) { /* lvsl */
+            emit_ea(b, in, true);
+            b.mov_imm32(10, 15u);
+            b.and_reg(false, 9, 9, 10);
+            b.mov_imm64(12, (uint64_t)(uintptr_t)&kVmxIota[0]);
+            b.ldr_q(0, 12, 0);
+            b.neon_dup(1, 9, 0);
+            b.neon_add(0, 0, 1, 0);
+            b.add_imm(true, 11, 19, (uint16_t)vr_off(in.rd));
+            b.str_q(0, 11, 0);
+            return true;
+        }
         const bool is_load = (xo == 103 || xo == 359); /* lvx / lvxl */
         const bool is_store = (xo == 231 || xo == 487); /* stvx / stvxl */
         if ((is_load || is_store) && vm_base && (!is_store || fast_store_ok())) {

@@ -120,6 +120,8 @@ struct A64Builder {
     void neon_cmgt(int vd, int vn, int vm, int esize);
     void neon_cmhi(int vd, int vn, int vm, int esize);
     void neon_fmla(int vd, int vn, int vm);
+    void neon_fadd(int vd, int vn, int vm);
+    void neon_fsub(int vd, int vn, int vm);
     void neon_and(int vd, int vn, int vm);
     void neon_orr(int vd, int vn, int vm);
     void neon_eor(int vd, int vn, int vm);

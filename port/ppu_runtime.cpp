@@ -54,6 +54,14 @@ static int s_prof_on = -1;
 static uint64_t s_prof_blocks, s_prof_mem_r, s_prof_mem_w, s_prof_fallback;
 static uint64_t s_prof_fb_ops[PPU_OP_VMX + 1];
 static uint64_t s_prof_slow_ops[PPU_OP_VMX + 1];
+/* VMX slow-op breakdown for DCP3_PPU_PROF=1:
+ * [0..1023]   opcode 31 X-form XO
+ * [1024..1087] opcode 4 VA-form XO
+ * [1088..2111] opcode 4 other X-form XO */
+static uint64_t s_prof_vmx_slow[2112];
+/* Byte-shift store slow calls, split by EA alignment:
+ * 0 stvlx, 1 stvrx, 2 stvlxl, 3 stvrxl; [0]=aligned, [1]=unaligned. */
+static uint64_t s_prof_vmx_bs_split[4][2];
 
 /* Hot JIT block starts, 4-way associative by guest PC. Only touched when
  * DCP3_PPU_PROF is on. */
@@ -112,6 +120,73 @@ extern "C" void dcps3_ppu_prof_slow(uint16_t op, int is_fp)
     (void)is_fp;
     if (op > PPU_OP_VMX) op = PPU_OP_VMX;
     ppu_prof_inc(&s_prof_slow_ops[op]);
+}
+extern "C" void dcps3_ppu_prof_vmx_slow(uint32_t raw, uint32_t ea)
+{
+    if (!ppu_prof_on()) return;
+    const uint32_t opcd = raw >> 26;
+    uint32_t key;
+    if (opcd == 31u) {
+        const uint32_t xo = (raw >> 1) & 0x3ffu;
+        key = xo;
+        int bi = -1;
+        switch (xo) {
+        case 647: bi = 0; break; /* stvlx */
+        case 679: bi = 1; break; /* stvrx */
+        case 903: bi = 2; break; /* stvlxl */
+        case 935: bi = 3; break; /* stvrxl */
+        default: break;
+        }
+        if (bi >= 0) {
+            const int unaligned = (ea & 15u) != 0;
+            __atomic_fetch_add(&s_prof_vmx_bs_split[bi][unaligned], 1, __ATOMIC_RELAXED);
+        }
+    } else if (opcd == 4u) {
+        const uint32_t low6 = raw & 0x3fu;
+        /* VA-form XO lives in bits 26..31; other VMX forms use the low 11
+         * bits and are keyed separately so they cannot collide. */
+        key = (low6 >= 32u && low6 <= 47u) ? 1024u + low6
+                                           : 1088u + (raw & 0x7ffu);
+    } else {
+        return;
+    }
+    __atomic_fetch_add(&s_prof_vmx_slow[key], 1, __ATOMIC_RELAXED);
+}
+static const char* vmx_slow_name(uint32_t key, char* buf, size_t n)
+{
+    if (key < 1024u) {
+        switch (key) {
+        case 6: return "lvsl"; case 7: return "lvebx";
+        case 38: return "lvsr"; case 39: return "lvehx";
+        case 71: return "lvewx"; case 103: return "lvx";
+        case 135: return "stvebx"; case 167: return "stvehx";
+        case 199: return "stvewx"; case 231: return "stvx";
+        case 359: return "lvxl"; case 487: return "stvxl";
+        case 519: return "lvlx"; case 551: return "lvrx";
+        case 647: return "stvlx"; case 679: return "stvrx";
+        case 775: return "lvlxl"; case 807: return "lvrxl";
+        case 903: return "stvlxl"; case 935: return "stvrxl";
+        default: break;
+        }
+        snprintf(buf, n, "xo_%03X", (unsigned)key);
+        return buf;
+    }
+    if (key < 1088u) {
+        switch (key - 1024u) {
+        case 32: return "vmhaddshs"; case 33: return "vmhraddshs";
+        case 34: return "vmladduhm"; case 36: return "vmsumubm";
+        case 37: return "vmsummbm"; case 38: return "vmsumuhm";
+        case 39: return "vmsumuhs"; case 40: return "vmsumshm";
+        case 41: return "vmsumshs"; case 42: return "vsel";
+        case 43: return "vperm"; case 44: return "vsldoi";
+        case 46: return "vmaddfp"; case 47: return "vnmsubfp";
+        default: break;
+        }
+        snprintf(buf, n, "va_%02X", (unsigned)(key - 1024u));
+        return buf;
+    }
+    snprintf(buf, n, "x_%03X", (unsigned)(key - 1088u));
+    return buf;
 }
 
 /* PPU_MEMW_STATS=1: classify JIT slow stores that reach dcps3_jit_mem_write.
@@ -223,6 +298,47 @@ extern "C" void dcps3_ppu_prof_report(double window_s)
         fprintf(stderr, " slow:%s=%llu", ppu_op_name((PpuOp)slow_op[k]),
                 (unsigned long long)slow_top[k]);
     fprintf(stderr, "\n");
+    uint64_t vmx_top[6] = {0};
+    uint32_t vmx_key[6] = {0};
+    for (uint32_t i = 0; i < 2112u; i++) {
+        const uint64_t v = __atomic_exchange_n(&s_prof_vmx_slow[i], 0, __ATOMIC_RELAXED);
+        if (!v) continue;
+        for (int k = 0; k < 6; k++) {
+            if (v > vmx_top[k]) {
+                for (int j = 5; j > k; j--) { vmx_top[j] = vmx_top[j-1]; vmx_key[j] = vmx_key[j-1]; }
+                vmx_top[k] = v; vmx_key[k] = i; break;
+            }
+        }
+    }
+    uint64_t bs[4][2] = {};
+    int bs_any = 0;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 2; j++) {
+            bs[i][j] = __atomic_exchange_n(&s_prof_vmx_bs_split[i][j], 0, __ATOMIC_RELAXED);
+            bs_any |= bs[i][j] != 0;
+        }
+    }
+    if (vmx_top[0]) {
+        fprintf(stderr, "[ppu-vmxsl] %.1fs", window_s);
+        char nb[32];
+        for (int k = 0; k < 6 && vmx_top[k]; k++)
+            fprintf(stderr, " %s=%llu", vmx_slow_name(vmx_key[k], nb, sizeof nb),
+                    (unsigned long long)vmx_top[k]);
+        if (bs_any)
+            fprintf(stderr, " | stvlx:a=%llu/u=%llu stvrx:a=%llu/u=%llu stvlxl:a=%llu/u=%llu stvrxl:a=%llu/u=%llu",
+                    (unsigned long long)bs[0][0], (unsigned long long)bs[0][1],
+                    (unsigned long long)bs[1][0], (unsigned long long)bs[1][1],
+                    (unsigned long long)bs[2][0], (unsigned long long)bs[2][1],
+                    (unsigned long long)bs[3][0], (unsigned long long)bs[3][1]);
+        fprintf(stderr, "\n");
+    } else if (bs_any) {
+        fprintf(stderr, "[ppu-vmxsl] %.1fs stvlx:a=%llu/u=%llu stvrx:a=%llu/u=%llu stvlxl:a=%llu/u=%llu stvrxl:a=%llu/u=%llu\n",
+                window_s,
+                (unsigned long long)bs[0][0], (unsigned long long)bs[0][1],
+                (unsigned long long)bs[1][0], (unsigned long long)bs[1][1],
+                (unsigned long long)bs[2][0], (unsigned long long)bs[2][1],
+                (unsigned long long)bs[3][0], (unsigned long long)bs[3][1]);
+    }
     struct Hot { uint64_t hits; uint32_t pc; };
     Hot hot[8] = {};
     for (size_t i = 0; i < kHotSlots; i++) {
