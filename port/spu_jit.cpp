@@ -421,8 +421,34 @@ constexpr uint32_t kSpuLocalLoopBudget = 256;
  * semantics exactly. LS accesses bypass the helper's diagnostic gates; the JIT
  * is disabled whenever any SPU_LS_WATCH/SMC/PROBE diagnostic is configured
  * (dcps3_spu_jit_enabled), so these are the same gates the helper would see. */
+static bool emit_vec_const_movi(A64Builder& b, int vd, uint32_t v, int esize)
+{
+    if (esize == 0) {
+        b.neon_movi(vd, v & 0xFFu, 0xE, false);   /* 16B */
+        return true;
+    }
+    const int shifts = esize == 1 ? 2 : 4;
+    const uint32_t lane_mask = esize == 1 ? 0xFFFFu : 0xFFFFFFFFu;
+    const uint32_t x = v & lane_mask;
+    for (int shift = 0; shift < shifts; shift++) {
+        const uint32_t mask = 0xFFu << (shift * 8);
+        const int cmode = (esize == 1 ? 8 : 0) + shift * 2;
+        if (!(x & ~mask)) {
+            b.neon_movi(vd, (x >> (shift * 8)) & 0xFFu, cmode, false);
+            return true;
+        }
+        const uint32_t inv = (~x) & lane_mask;
+        if (!(inv & ~mask)) {
+            b.neon_movi(vd, (inv >> (shift * 8)) & 0xFFu, cmode, true);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void emit_vec_const(A64Builder& b, int vd, uint32_t v, int esize)
 {
+    if (emit_vec_const_movi(b, vd, v, esize)) return;
     b.mov_imm32(9, v);
     b.neon_dup(vd, 9, esize);
 }

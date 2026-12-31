@@ -535,6 +535,14 @@ void A64Builder::neon_dup(int vd, int wn, int esize)
          reg_field(wn) | rd_field(vd));
 }
 
+void A64Builder::neon_movi(int vd, unsigned imm8, int cmode, bool invert)
+{
+    assert(imm8 <= 0xFFu && cmode >= 0 && cmode <= 0xF);
+    emit(0x4F000400u | (invert ? 0x20000000u : 0u) |
+         ((imm8 >> 5) << 16) | ((uint32_t)cmode << 12) |
+         ((imm8 & 0x1Fu) << 5) | rd_field(vd));
+}
+
 void A64Builder::neon_add(int vd, int vn, int vm, int esize)
 { assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 0, esize, 16)); }
 

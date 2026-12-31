@@ -115,6 +115,7 @@ struct A64Builder {
     void ldr_q(int qt, int rn, uint32_t off);
     void str_q(int qt, int rn, uint32_t off);
     void neon_dup(int vd, int wn, int esize);
+    void neon_movi(int vd, unsigned imm8, int cmode, bool invert);
     void neon_add(int vd, int vn, int vm, int esize);
     void neon_sub(int vd, int vn, int vm, int esize);
     void neon_cmeq(int vd, int vn, int vm, int esize);
