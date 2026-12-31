@@ -1132,6 +1132,15 @@ static void emit_exit_continue_reg(A64Builder& b, int wreg)
     }
 }
 
+static size_t emit_cond_branch_test(A64Builder& b, const Decoded& d)
+{
+    const bool half = (d.op == SPU_brhz || d.op == SPU_brhnz);
+    if (half) b.ldrh_uoff(9, 20, d.rt * 16u);
+    else      b.ldr_uoff(false, 9, 20, d.rt * 16u);
+    const bool nonzero_is_not_taken = (d.op == SPU_brz || d.op == SPU_brhz);
+    return b.cbz_placeholder(false, 9, nonzero_is_not_taken);
+}
+
 static void emit_exit_stop(A64Builder& b, uint32_t pc, uint32_t stop_code, uint32_t status)
 {
     b.mov_imm32(9, pc);
@@ -1296,13 +1305,9 @@ static bool emit_instruction(A64Builder& b, const Decoded& d, uint32_t pc, uint3
         return true;
     }
     case SPU_brz: case SPU_brnz: case SPU_brhz: case SPU_brhnz: {
-        const bool half = (d.op == SPU_brhz || d.op == SPU_brhnz);
-        if (half) b.ldrh_uoff(9, 20, d.rt * 16u);
-        else      b.ldr_uoff(false, 9, 20, d.rt * 16u);
         /* For brz/brhz, a nonzero condition means not taken; for brnz/brhnz,
          * a zero condition means not taken. Jump over the taken exit. */
-        const bool nonzero_is_not_taken = (d.op == SPU_brz || d.op == SPU_brhz);
-        const size_t to_next = b.cbz_placeholder(false, 9, nonzero_is_not_taken);
+        const size_t to_next = emit_cond_branch_test(b, d);
         size_t target_pos;
         if (labels && d.tgt < pc && labels->find(d.tgt, &target_pos)) {
             emit_local_loop_branch(b, d.tgt, target_pos);
@@ -1522,6 +1527,27 @@ static bool compile_block(const SpuImage& img, uint32_t start_pc,
         }
         const uint32_t next = (pc + 4u) & 0x3FFFCu;
         labels.add(pc, b.pos());
+        if (count + 1 < kMaxBlockInsns &&
+            (d.op == SPU_brz || d.op == SPU_brnz || d.op == SPU_brhz || d.op == SPU_brhnz)) {
+            size_t local_pos = 0;
+            const bool taken_local = d.tgt < pc && labels.find(d.tgt, &local_pos);
+            uint32_t raw2 = 0;
+            if (!taken_local && fetch_word(img, next, &raw2)) {
+                Decoded d2;
+                decode_insn(raw2, next, &d2);
+                size_t loop_pos = 0;
+                if ((d2.op == SPU_br || d2.op == SPU_bra) &&
+                    d2.tgt < next && labels.find(d2.tgt, &loop_pos)) {
+                    const size_t to_next = emit_cond_branch_test(b, d);
+                    emit_exit_continue_imm(b, d.tgt);
+                    b.patch_cbz(to_next, b.pos());
+                    emit_local_loop_branch(b, d2.tgt, loop_pos);
+                    count += 2;
+                    ended = true;
+                    break;
+                }
+            }
+        }
         const bool stop = emit_instruction(b, d, pc, next, &labels);
         count++;
         if (stop) { ended = true; break; }
