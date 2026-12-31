@@ -2,7 +2,7 @@
 
 A native Android (arm64-v8a) runtime/port of **Dragon's Crown** for PS3 (BLUS30767, version 1.00), built on the [ps3recomp](https://github.com/soyjxck/ps3recomp) toolkit. At runtime, PPU and SPU/SPURS code from the user's decrypted `EBOOT.ELF` is translated on device by the project's AArch64 JITs, with interpreter fallbacks for unsupported or cold code. The toolkit supplies the HLE runtime, PS3 memory/SPU plumbing, and Vulkan renderer.
 
-> **No game data is included in this repository or its APKs.** You must supply your own legally acquired copy of the game, its decrypted `EBOOT.ELF`, and a disc image at runtime.
+> **No game data is included in this repository or its APKs.** You must supply your own legally acquired disc image at runtime and its decrypted `EBOOT.ELF` at runtime.
 
 ## Features
 
@@ -28,7 +28,7 @@ Only the **BLUS30767 1.00** release of Dragon's Crown is supported.
 
 - Android 12 or newer, arm64-v8a
 - Vulkan-capable GPU
-- Your own legally acquired copy of Dragon's Crown for PS3 (BLUS30767 1.00), with its decrypted `EBOOT.ELF` and ISO
+- Your own legally acquired Dragon's Crown for PS3 (BLUS30767 1.00) disc image and its decrypted `EBOOT.ELF`
 
 ### Building
 
@@ -41,11 +41,11 @@ Only the **BLUS30767 1.00** release of Dragon's Crown is supported.
 
 1. Install the APK from the releases page (or build one below).
 2. Open **Dragon's Crown PS3**.
-3. On the setup screen, choose your **game ISO** and your decrypted **EBOOT.ELF**, optionally manage your **GPU driver**, adjust **Graphics & tweaks**, then press **Start game**. Encrypted `EBOOT.BIN`/SELF files are rejected; select the decrypted ELF.
+3. On the setup screen, choose your **disc image** and its decrypted **EBOOT.ELF**, optionally manage your **GPU driver**, adjust **Graphics & tweaks**, then press **Start game**. Encrypted `EBOOT.BIN`/SELF files are rejected; select the decrypted ELF.
 4. While playing, swipe from the **left edge** to open the graphics drawer. On a dual-screen device, the companion deck appears on the second display.
 5. If something goes wrong, return to setup and use **Export logs**, then share the zip from `Downloads/DragonCrownLogs/`.
 
-Your imported `EBOOT.ELF` is kept in app-private storage; the ISO is read through Android's document picker. Both remain on the device.
+Your imported `EBOOT.ELF` is kept in app-private storage; the disc image is read through Android's document picker. Both remain on the device.
 
 ## Building from Source
 
