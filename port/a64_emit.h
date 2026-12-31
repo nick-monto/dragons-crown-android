@@ -35,6 +35,7 @@ struct A64Builder {
     void subs_reg(bool is64, int rd, int rn, int rm);
     void sbcs_reg(bool is64, int rd, int rn, int rm);
     void and_reg(bool is64, int rd, int rn, int rm);
+    void and_imm32(int rd, int rn, uint32_t imm);
     void bic_reg(bool is64, int rd, int rn, int rm);
     void orr_reg(bool is64, int rd, int rn, int rm);
     void eor_reg(bool is64, int rd, int rn, int rm);

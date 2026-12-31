@@ -104,6 +104,22 @@ void A64Builder::sbcs_reg(bool is64, int rd, int rn, int rm)
          reg_field(rn) | rd_field(rd));
 }
 
+void A64Builder::and_imm32(int rd, int rn, uint32_t imm)
+{
+    unsigned start = 0, runs = 0, ones = 0;
+    for (unsigned i = 0; i < 32; i++) {
+        const bool cur = (imm >> i) & 1u;
+        const bool prev = (imm >> ((i + 31) & 31)) & 1u;
+        if (cur) ones++;
+        if (cur && !prev) { start = i; runs++; }
+    }
+    assert(ones > 0 && ones < 32 && runs == 1);
+    const unsigned immr = (32u - start) & 31u;
+    const unsigned imms = ones - 1u;
+    emit(0x12000000u | (immr << 16) | (imms << 10) |
+         reg_field(rn) | rd_field(rd));
+}
+
 void A64Builder::and_reg(bool is64, int rd, int rn, int rm)
 {
     emit((is64 ? 0x8A000000u : 0x0A000000u) | rm_field(rm) |

@@ -456,8 +456,7 @@ static void emit_ls_addr_imm(A64Builder& b, uint32_t ra, int32_t imm)
 {
     b.ldr_uoff(false, 9, 20, ra * 16u);
     emit_add_imm_words(b, 9, 9, imm);
-    b.mov_imm32(10, 0x3FFF0u);
-    b.and_reg(false, 9, 9, 10);
+    b.and_imm32(9, 9, 0x3FFF0u);
     b.add_reg(true, 9, 21, 9);
 }
 
@@ -466,14 +465,18 @@ static void emit_ls_addr_reg(A64Builder& b, uint32_t ra, uint32_t rb)
     b.ldr_uoff(false, 9, 20, ra * 16u);
     b.ldr_uoff(false, 10, 20, rb * 16u);
     b.add_reg(false, 9, 9, 10);
-    b.mov_imm32(10, 0x3FFF0u);
-    b.and_reg(false, 9, 9, 10);
+    b.and_imm32(9, 9, 0x3FFF0u);
     b.add_reg(true, 9, 21, 9);
 }
 
 static void emit_ls_addr_abs(A64Builder& b, uint32_t ls)
 {
-    b.mov_imm32(9, ls & 0x3FFF0u);
+    ls &= 0x3FFF0u;
+    if (ls <= 0xFFFu) {
+        b.add_imm(true, 9, 21, (uint16_t)ls);
+        return;
+    }
+    b.mov_imm32(9, ls);
     b.add_reg(true, 9, 21, 9);
 }
 
@@ -513,8 +516,7 @@ static void emit_spu_qbyte_shift(A64Builder& b, const Decoded& d, bool rot,
     } else {
         b.ldr_uoff(false, 9, 20, d.rb * 16u);
         if (bi) b.lsr_imm(false, 9, 9, 3);
-        b.mov_imm32(10, 0x1Fu);
-        b.and_reg(false, 9, 9, 10);
+        b.and_imm32(9, 9, 0x1Fu);
         b.neon_dup(2, 9, 0);
         b.neon_add(1, 1, 2, 0);
     }
@@ -772,12 +774,10 @@ static bool emit_inline_common(A64Builder& b, const Decoded& d)
         emit_spu_iota(b, 1);
         b.ldr_uoff(false, 9, 20, d.rb * 16u);
         if (d.op == SPU_rotqmbybi) b.lsr_imm(false, 9, 9, 3);
-        b.mov_imm32(10, 0x1Fu);
-        b.and_reg(false, 9, 9, 10);
+        b.and_imm32(9, 9, 0x1Fu);
         b.mov_imm32(10, 0u);
         b.sub_reg(false, 9, 10, 9);
-        b.mov_imm32(10, 0x1Fu);
-        b.and_reg(false, 9, 9, 10);
+        b.and_imm32(9, 9, 0x1Fu);
         b.neon_dup(2, 9, 0);
         b.neon_sub(1, 1, 2, 0);
         emit_spu_perm(b, 0, 1, 0);
