@@ -16,7 +16,7 @@
         android:allowBackup="false"
         android:hasFragileUserData="true"
         android:extractNativeLibs="true"
-        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:theme="@style/AppTheme"
         android:hardwareAccelerated="true"
         android:isGame="true"
         android:appCategory="game">

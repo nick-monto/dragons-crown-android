@@ -6,7 +6,6 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.os.Build;
-import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.ViewGroup;
 
@@ -34,16 +33,15 @@ final class TweaksDrawer extends ViewGroup {
         this.touchPad = touchPad;
         edgeZone = dp(32);
         swipeThreshold = dp(42);
-        panel = new SettingsPanel(context, this::close);
+        panel = new SettingsPanel(context, this::close, true);
         panel.setVisibility(GONE);
         addView(panel, new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-        edgePaint.setColor(Color.rgb(201, 162, 39));
+        edgePaint.setColor(DeckTheme.GOLD);
     }
 
     private float dp(float v) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                getResources().getDisplayMetrics());
+        return AppTheme.dp(getContext(), v);
     }
 
     private void open() {

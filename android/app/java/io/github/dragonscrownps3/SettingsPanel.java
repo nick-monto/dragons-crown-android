@@ -2,11 +2,12 @@ package io.github.dragonscrownps3;
 
 import android.app.AlertDialog;
 import android.content.Context;
-import android.graphics.Color;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -17,63 +18,83 @@ import android.widget.Toast;
 final class SettingsPanel extends ScrollView {
     private final Context context;
     private final Runnable onClose;
+    private final boolean embedded;
     private LinearLayout list;
 
-    SettingsPanel(Context context, Runnable onClose) {
+    SettingsPanel(Context context, Runnable onClose, boolean embedded) {
         super(context);
         this.context = context;
         this.onClose = onClose;
-        setBackgroundColor(Color.BLACK);
+        this.embedded = embedded;
+        setBackground(embedded ? AppTheme.solid(DeckTheme.BACKGROUND)
+                : AppTheme.backdrop(context));
         setFillViewport(true);
+        setVerticalScrollBarEnabled(false);
+        setOverScrollMode(OVER_SCROLL_NEVER);
         rebuild();
     }
 
     private float dp(float v) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                context.getResources().getDisplayMetrics());
+        return AppTheme.dp(context, v);
     }
 
     private void rebuild() {
         removeAllViews();
+        FrameLayout holder = new FrameLayout(context);
         list = new LinearLayout(context);
         list.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) dp(24);
-        list.setPadding(pad, pad, pad, pad);
+
+        if (embedded) {
+            list.setPadding((int) dp(20), (int) dp(16), (int) dp(20), (int) dp(22));
+            holder.addView(list, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        } else {
+            AppTheme.applyPanel(list, context);
+            list.setPadding((int) dp(22), (int) dp(18), (int) dp(22), (int) dp(24));
+            int screenW = context.getResources().getDisplayMetrics().widthPixels;
+            int width = Math.min(screenW - (int) dp(32), (int) dp(760));
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    width, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL);
+            lp.topMargin = (int) dp(10);
+            lp.bottomMargin = (int) dp(20);
+            holder.addView(list, lp);
+        }
 
         LinearLayout headerRow = new LinearLayout(context);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView header = new TextView(context);
-        header.setText("Graphics & tweaks");
-        header.setTextColor(Color.WHITE);
-        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        header.setGravity(Gravity.CENTER);
+        TextView header = AppTheme.title(context, "Graphics & tweaks",
+                embedded ? 21f : 24f);
+        header.setGravity(Gravity.START);
+        headerRow.addView(header, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (onClose != null) {
-            headerRow.addView(header, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            Button close = new Button(context);
-            close.setText("Close");
-            close.setAllCaps(false);
-            close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            Button close = AppTheme.compactButton(context, "Close");
             close.setOnClickListener(v -> onClose.run());
-            headerRow.addView(close, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        } else {
-            headerRow.addView(header, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.leftMargin = (int) dp(10);
+            headerRow.addView(close, clp);
         }
         list.addView(headerRow);
 
-        TextView hint = new TextView(context);
-        hint.setText("Changes take effect the next time you start the game. "
-                + "A manual files/env.txt overrides these values. "
-                + "Frame interpolation needs a 120 Hz display, uses FSR 3.1, and disables dynamic resolution.");
-        hint.setTextColor(Color.LTGRAY);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        hint.setPadding(0, (int) dp(8), 0, 0);
+        View ornament = AppTheme.divider(context);
+        LinearLayout.LayoutParams ornamentLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) dp(22));
+        ornamentLp.topMargin = (int) dp(4);
+        list.addView(ornament, ornamentLp);
+
+        TextView hint = AppTheme.body(context,
+                "Changes take effect the next time you start the game. "
+                        + "A manual files/env.txt overrides these values. "
+                        + "Frame interpolation needs a 120 Hz display, uses FSR 3.1, "
+                        + "and disables dynamic resolution.");
+        hint.setTextColor(DeckTheme.MUTED);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        hint.setPadding(0, (int) dp(6), 0, 0);
         list.addView(hint);
 
-        section("Graphics");
+        section("GRAPHICS");
         choice("Render resolution", GameSettings.SCALE_LABELS, GameSettings.SCALE_VALUES,
                 GameSettings.SCALE, "");
         choice("Frame interpolation", GameSettings.FRAMEGEN_LABELS, GameSettings.FRAMEGEN_VALUES,
@@ -88,13 +109,13 @@ final class SettingsPanel extends ScrollView {
         toggle("Dynamic resolution", GameSettings.DYNRES, false);
         toggle("Adreno Turbo Mode", GameSettings.ADRENO_TURBO, false);
 
-        section("Diagnostics");
+        section("DIAGNOSTICS");
         toggle("Vulkan frame stats in boot log", GameSettings.FPS_LOG, false);
         toggle("Detailed boot / job timings", GameSettings.BOOT_STATS, false);
         toggle("Verbose runtime logging", GameSettings.VERBOSE, false);
         toggle("JIT selftest at startup", GameSettings.JIT_SELFTEST, false);
 
-        section("Tweaks");
+        section("TWEAKS");
         Button resetTouch = row("Reset touch-control layout");
         resetTouch.setOnClickListener(v -> {
             context.getSharedPreferences("touchpad", Context.MODE_PRIVATE).edit().clear().apply();
@@ -109,24 +130,23 @@ final class SettingsPanel extends ScrollView {
                     Toast.LENGTH_SHORT).show();
         });
 
-        addView(list, new ViewGroup.LayoutParams(
+        addView(holder, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void section(String text) {
-        TextView tv = new TextView(context);
-        tv.setText(text);
-        tv.setTextColor(Color.rgb(201, 162, 39));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        tv.setPadding(0, (int) dp(16), 0, (int) dp(4));
-        list.addView(tv);
+        TextView tv = AppTheme.section(context, text);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) dp(16);
+        lp.bottomMargin = (int) dp(2);
+        list.addView(tv, lp);
     }
 
     private Button row(String label) {
-        Button b = new Button(context);
-        b.setText(label);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        b.setAllCaps(false);
+        Button b = AppTheme.secondaryButton(context, label);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        b.setPadding((int) dp(16), (int) dp(10), (int) dp(16), (int) dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = (int) dp(6);
@@ -153,9 +173,11 @@ final class SettingsPanel extends ScrollView {
         return b;
     }
 
-    private static void updateChoice(Button b, String title, String[] labels,
-                                     String[] values, String current) {
-        b.setText(title + ": " + labels[GameSettings.indexOf(values, current)]);
+    private void updateChoice(Button b, String title, String[] labels,
+                              String[] values, String current) {
+        int idx = GameSettings.indexOf(values, current);
+        String value = (idx >= 0 && idx < labels.length) ? labels[idx] : current;
+        b.setText(AppTheme.twoTone(title, value));
     }
 
     private Button toggle(final String title, final String key, final boolean def) {
@@ -169,7 +191,7 @@ final class SettingsPanel extends ScrollView {
         return b;
     }
 
-    private static void updateToggle(Button b, String title, boolean on) {
-        b.setText(title + ": " + (on ? "On" : "Off"));
+    private void updateToggle(Button b, String title, boolean on) {
+        b.setText(AppTheme.twoTone(title, on ? "On" : "Off"));
     }
 }

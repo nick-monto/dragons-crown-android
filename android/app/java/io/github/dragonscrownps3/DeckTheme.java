@@ -1,6 +1,6 @@
 package io.github.dragonscrownps3;
 
-/** Palette for the companion deck. */
+/** Palette shared by the companion deck and the app menus. */
 final class DeckTheme {
     static final int BACKGROUND = 0xFF0E0B09;
     static final int PANEL = 0xFF19140F;

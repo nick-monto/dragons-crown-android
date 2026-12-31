@@ -10,7 +10,7 @@ A native Android (arm64-v8a) runtime/port of **Dragon's Crown** for PS3 (BLUS307
 - **Runtime SPU/SPURS execution** — embedded SPU programs, SPURS policy modules, tasks, and CRI ADX2 job binaries are translated/interpreted on device from the user's EBOOT; no SPU code is lifted at build time.
 - **Native Android runtime** — arm64-v8a, Android 12+ (API 31), Vulkan renderer, 60 Hz game clock.
 - **Dual-screen companion deck** — on devices with a second display (such as the AYN Thor), shows the active character, items, quests, map, and skills. Touch-scrollable, and reads both save data and live game state.
-- **In-game graphics and tweaks drawer** — swipe from the left edge while playing, or use **Graphics & tweaks…** on the setup screen. Includes render scale (540p–1440p), FSR 1.0 / FSR 3.1 / Snapdragon SGSR2 / TAA upscalers, anisotropic filtering, V-Sync, dynamic resolution, FSR 2x frame interpolation (experimental, needs a 120 Hz display), Adreno Turbo Mode, and diagnostics toggles.
+- **In-game graphics and tweaks drawer** — swipe from the left edge while playing, or use **Graphics & tweaks** on the setup screen. Includes render scale (540p–1440p), FSR 1.0 / FSR 3.1 / Snapdragon SGSR2 / TAA upscalers, anisotropic filtering, V-Sync, dynamic resolution, FSR 2x frame interpolation (experimental, needs a 120 Hz display), Adreno Turbo Mode, and diagnostics toggles.
 - **Custom GPU drivers** — import an AdrenoTools-format driver `.zip` and select it per install. A failed custom-driver boot automatically falls back to the system driver.
 - **Performance hooks** — Android Dynamic Performance Framework hints, big/prime-core affinity for guest threads, and optional Adreno Turbo clock boost.
 - **Log export** — writes boot logs and recent process-exit/ANR traces to `Downloads/DragonCrownLogs/` for troubleshooting without adb.
@@ -41,8 +41,8 @@ Only the **BLUS30767 1.00** release of Dragon's Crown is supported.
 ## Using the App
 
 1. Install the APK from the releases page (or build one below).
-2. Open **Dragon Crown PS3**.
-3. On the setup screen, select your **game ISO** and your decrypted **EBOOT.ELF**, optionally choose a **GPU driver**, adjust **Graphics & tweaks…**, then press **Start game**. Encrypted `EBOOT.BIN`/SELF files are rejected; select the decrypted ELF.
+2. Open **Dragon's Crown PS3**.
+3. On the setup screen, choose your **game ISO** and your decrypted **EBOOT.ELF**, optionally manage your **GPU driver**, adjust **Graphics & tweaks**, then press **Start game**. Encrypted `EBOOT.BIN`/SELF files are rejected; select the decrypted ELF.
 4. While playing, swipe from the **left edge** to open the graphics drawer. On a dual-screen device, the companion deck appears on the second display.
 5. If something goes wrong, return to setup and use **Export logs**, then share the zip from `Downloads/DragonCrownLogs/`.
 
@@ -97,7 +97,7 @@ On a tag push the workflow checks that the tag matches `versionName` in `android
 To start a release from the command line:
 
 ```bash
-git tag -a v0.1.0 -m "Dragon Crown PS3 Android 0.1.0"
+git tag -a v0.1.0 -m "Dragon's Crown PS3 Android 0.1.0"
 git push origin v0.1.0
 ```
 

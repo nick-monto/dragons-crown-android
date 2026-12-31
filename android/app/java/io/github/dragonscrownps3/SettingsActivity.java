@@ -10,7 +10,7 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setContentView(new SettingsPanel(this, this::finish));
+        setContentView(new SettingsPanel(this, this::finish, false));
         Fullscreen.apply(this);
     }
 

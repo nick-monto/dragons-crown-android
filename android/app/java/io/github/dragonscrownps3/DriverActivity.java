@@ -5,13 +5,19 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -32,56 +38,90 @@ public class DriverActivity extends Activity {
     private boolean busy;
 
     private float dp(float v) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+        return AppTheme.dp(this, v);
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.BLACK);
-        int pad = (int) dp(20);
-        root.setPadding(pad, pad, pad, pad);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackground(AppTheme.backdrop(this));
 
-        TextView title = new TextView(this);
-        title.setText("GPU driver");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        root.addView(title);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int width = Math.min(screenW - (int) dp(32), (int) dp(760));
+        content.setPadding(0, (int) dp(16), 0, (int) dp(14));
 
-        TextView help = new TextView(this);
-        help.setText("Tap a package to use it. Touch and hold a package to remove it. "
-                + "Custom drivers apply the next time the game starts. "
-                + "If a driver fails to start, the app automatically falls back to "
-                + "System driver on the next launch and shows a notice.");
-        help.setTextColor(Color.LTGRAY);
-        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        help.setPadding(0, (int) dp(8), 0, 0);
-        root.addView(help);
+        TextView title = AppTheme.title(this, "GPU DRIVER", 26f);
+        title.setGravity(Gravity.START);
+        content.addView(title);
 
-        status = new TextView(this);
-        status.setTextColor(Color.rgb(220, 220, 160));
-        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        status.setPadding(0, (int) dp(12), 0, (int) dp(12));
-        root.addView(status);
+        View ornament = AppTheme.divider(this);
+        LinearLayout.LayoutParams ornamentLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) dp(22));
+        ornamentLp.topMargin = (int) dp(4);
+        content.addView(ornament, ornamentLp);
+
+        TextView help = AppTheme.body(this,
+                "Tap a package to use it. Touch and hold a package to remove it. "
+                        + "Custom drivers apply the next time the game starts. "
+                        + "If a driver fails to start, the app automatically falls back to "
+                        + "System driver on the next launch and shows a notice.");
+        help.setTextColor(DeckTheme.MUTED);
+        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        help.setPadding(0, (int) dp(2), 0, 0);
+        content.addView(help);
+
+        status = AppTheme.body(this, "");
+        status.setTextColor(DeckTheme.GOLD_BRIGHT);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        status.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
+        status.setPadding(0, (int) dp(10), 0, (int) dp(8));
+        status.setMaxLines(2);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        content.addView(status);
 
         ListView list = new ListView(this);
-        list.setBackgroundColor(Color.BLACK);
+        AppTheme.applyPanel(list, this);
+        list.setPadding((int) dp(10), (int) dp(6), (int) dp(10), (int) dp(6));
+        list.setClipToPadding(false);
+        list.setCacheColorHint(Color.TRANSPARENT);
+        list.setDivider(new ColorDrawable(DeckTheme.PANEL_EDGE));
+        list.setDividerHeight(Math.max(1, (int) dp(1)));
+        StateListDrawable selector = new StateListDrawable();
+        selector.addState(new int[] { android.R.attr.state_pressed },
+                new ColorDrawable(0xFF2A2014));
+        selector.addState(new int[] { },
+                new ColorDrawable(Color.TRANSPARENT));
+        list.setSelector(selector);
+        list.setDrawSelectorOnTop(false);
+
         adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1,
                 new ArrayList<String>()) {
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
                 TextView tv = (TextView) super.getView(position, convertView, parent);
-                tv.setTextColor(Color.WHITE);
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-                tv.setPadding(0, (int) dp(12), 0, (int) dp(12));
+                String text = tv.getText() == null ? "" : tv.getText().toString();
+                if (text.contains("not usable")) {
+                    tv.setTextColor(0xFFE09A66);
+                } else if (text.startsWith("\u2713")) {
+                    tv.setTextColor(DeckTheme.GOLD_BRIGHT);
+                } else {
+                    tv.setTextColor(DeckTheme.TEXT);
+                }
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                tv.setTypeface(Typeface.create(Typeface.SERIF, Typeface.NORMAL));
+                tv.setPadding(0, (int) dp(11), 0, (int) dp(11));
+                tv.setLineSpacing(0, 1.12f);
                 return tv;
             }
         };
         list.setAdapter(adapter);
-        root.addView(list, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        listLp.topMargin = (int) dp(2);
+        content.addView(list, listLp);
 
         list.setOnItemClickListener((parent, view, position, id) -> {
             if (busy) return;
@@ -111,11 +151,16 @@ public class DriverActivity extends Activity {
             return true;
         });
 
-        importBtn = new Button(this);
-        importBtn.setText("Import driver (.zip)");
+        importBtn = AppTheme.primaryButton(this, "Import driver package (.zip)");
         importBtn.setOnClickListener(v -> pickZip());
-        root.addView(importBtn);
+        LinearLayout.LayoutParams importLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, (int) dp(50));
+        importLp.topMargin = (int) dp(10);
+        content.addView(importBtn, importLp);
 
+        FrameLayout.LayoutParams contentLp = new FrameLayout.LayoutParams(
+                width, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        root.addView(content, contentLp);
         setContentView(root);
         Fullscreen.apply(this);
     }
@@ -148,7 +193,7 @@ public class DriverActivity extends Activity {
         adapter.clear();
         adapter.addAll(labels);
         adapter.notifyDataSetChanged();
-        status.setText("Current: " + selName);
+        status.setText(busy ? "Importing driver\u2026" : "Current: " + selName);
         importBtn.setEnabled(!busy);
     }
 
