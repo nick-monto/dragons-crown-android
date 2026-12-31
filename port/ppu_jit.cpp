@@ -150,6 +150,10 @@ constexpr uint32_t kLrOff = (uint32_t)offsetof(PpuState, lr);
 constexpr uint32_t kCtrOff = (uint32_t)offsetof(PpuState, ctr);
 constexpr uint32_t kXerOff = (uint32_t)offsetof(PpuState, xer);
 constexpr uint32_t kVrsaveOff = (uint32_t)offsetof(PpuState, vrsave);
+constexpr uint32_t kVscrOff = (uint32_t)offsetof(PpuState, vscr);
+alignas(16) static const uint8_t kVmxIota[16] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+};
 constexpr uint32_t kCiaOff = (uint32_t)offsetof(PpuState, cia);
 
 uint32_t cr_shift(int bf) { return (uint32_t)((7 - bf) * 4); }
@@ -754,10 +758,14 @@ void emit_prologue(A64Builder& b)
     b.str_uoff(true, 30, 31, 24);
     b.str_uoff(true, 22, 31, 32);
     b.str_uoff(true, 23, 31, 40);
+    b.str_uoff(true, 24, 31, 48);
+    b.str_uoff(true, 25, 31, 56);
     b.mov_imm32(23, kLocalLoopBudget); /* x23 = local-loop budget */
     b.mov_reg(19, 0);                 /* x19 = PpuState* */
     b.mov_imm64(21, (uint64_t)(uintptr_t)vm_base); /* x21 = guest VM base */
     b.mov_imm64(22, (uint64_t)(uintptr_t)&g_ppu_vm_page[0]); /* page table */
+    b.mov_imm64(24, (uint64_t)(uintptr_t)&g_ppu_jit_chain[0]); /* chain table */
+    b.mov_imm32(25, 2654435761u);     /* chain hash multiplier */
 }
 
 void emit_epilogue(A64Builder& b)
@@ -768,6 +776,8 @@ void emit_epilogue(A64Builder& b)
     b.ldr_uoff(true, 30, 31, 24);
     b.ldr_uoff(true, 22, 31, 32);
     b.ldr_uoff(true, 23, 31, 40);
+    b.ldr_uoff(true, 24, 31, 48);
+    b.ldr_uoff(true, 25, 31, 56);
     b.add_imm(true, 31, 31, 64);
     b.ret();
 }
@@ -790,12 +800,10 @@ static void emit_chain_lookup(A64Builder& b)
 {
     const size_t miss_zero = b.cbz_placeholder(true, 9, false);
     b.lsr_imm(false, 10, 9, 2);
-    b.mov_imm32(11, 2654435761u);
-    b.mul(false, 10, 10, 11);
+    b.mul(false, 10, 10, 25);
     b.lsr_imm(false, 10, 10, 16);
     b.lsl_imm(true, 10, 10, 3);
-    b.mov_imm64(11, (uint64_t)(uintptr_t)&g_ppu_jit_chain[0]);
-    b.add_reg(true, 11, 11, 10);
+    b.add_reg(true, 11, 24, 10);
     b.ldar_x(11, 11);
     const size_t miss_null = b.cbz_placeholder(true, 11, false);
     b.ldr_uoff(false, 10, 11, 8);
@@ -1348,6 +1356,59 @@ bool emit_fp_arith(A64Builder& b, const PpuInsn& in)
 
 uint32_t vr_off(int r) { return (uint32_t)offsetof(PpuState, vr) + (uint32_t)r * 16u; }
 
+static void emit_vmx_load_vr(A64Builder& b, int q, int vr)
+{
+    b.add_imm(true, 11, 19, (uint16_t)vr_off(vr));
+    b.ldr_q(q, 11, 0);
+    b.neon_rev32(q, q);
+}
+
+static void emit_vmx_store_vr(A64Builder& b, int q, int vr)
+{
+    b.neon_rev32(q, q);
+    b.add_imm(true, 11, 19, (uint16_t)vr_off(vr));
+    b.str_q(q, 11, 0);
+}
+
+/* Exact NEON lowering of VMX float multiply-add. The runtime slow path is
+ * kept for VSCR[NJ], where denormals must be flushed on input and output. */
+static bool emit_vmx_fma(A64Builder& b, const PpuInsn& in, bool nmsub)
+{
+    b.ldr_uoff(false, 9, 19, kVscrOff);
+    const size_t nj_slow = b.tbz_placeholder(9, 16, true); /* NJ set -> slow */
+    emit_vmx_load_vr(b, 0, in.ra); /* a / x */
+    emit_vmx_load_vr(b, 1, in.rb); /* b / y */
+    emit_vmx_load_vr(b, 2, in.frc); /* c / z */
+    if (nmsub) {
+        b.mov_imm32(9, 0x80000000u);
+        b.neon_dup(3, 9, 2);
+        b.neon_eor(1, 1, 3);
+    }
+    b.neon_fmla(1, 0, 2); /* y + x*z */
+    if (nmsub) {
+        b.neon_eor(1, 1, 3);
+    }
+    /* vmx_n_fix: replace a NaN result with the default quiet NaN. */
+    b.mov_imm32(9, 0x7FFFFFFFu);
+    b.neon_dup(4, 9, 2);
+    b.neon_and(3, 1, 4);
+    b.mov_imm32(9, 0x7F800000u);
+    b.neon_dup(4, 9, 2);
+    b.neon_cmhi(3, 3, 4, 2);
+    b.mov_imm32(9, 0x7FC00000u);
+    b.neon_dup(4, 9, 2);
+    b.neon_and(5, 3, 4);
+    b.neon_bic(1, 1, 3);
+    b.neon_orr(1, 1, 5);
+    emit_vmx_store_vr(b, 1, in.rd);
+    const size_t skip_slow = b.b_placeholder();
+    const size_t slow_pos = b.pos();
+    b.patch_tbz(nj_slow, slow_pos);
+    emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+    b.patch_b(skip_slow, b.pos());
+    return true;
+}
+
 bool emit_vmx(A64Builder& b, const PpuInsn& in)
 {
     const uint32_t raw = in.raw;
@@ -1384,6 +1445,8 @@ bool emit_vmx(A64Builder& b, const PpuInsn& in)
             b.str_q(0, 11, 0);
             return true;
         }
+        if ((raw & 0x3Fu) == 46u) return emit_vmx_fma(b, in, false);
+        if ((raw & 0x3Fu) == 47u) return emit_vmx_fma(b, in, true);
     }
     if (opcd == 31) {
         const uint32_t xo = (raw >> 1) & 0x3ffu;
@@ -1415,6 +1478,60 @@ bool emit_vmx(A64Builder& b, const PpuInsn& in)
             const size_t slow_pos = emit_store_guard_tail(b, g);
             emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
             emit_store_guard_end(b, g, slow_pos);
+            return true;
+        }
+        if (vm_base && (xo == 519 || xo == 775 || xo == 551 || xo == 807)) {
+            const bool lvrx = (xo == 551 || xo == 807);
+            emit_ea(b, in, true);
+            b.mov_wreg(10, 9);
+            b.mov_imm32(12, ~15u);
+            b.and_reg(false, 9, 9, 12); /* aligned block */
+            const size_t skip_page = emit_page_check(b, 1);
+            b.mov_imm32(12, 15u);
+            b.and_reg(false, 10, 10, 12); /* sh */
+            b.add_reg(true, 11, 21, 9);
+            b.ldr_q(1, 11, 0);
+            b.mov_imm32(9, 0);
+            b.neon_dup(2, 9, 2);
+            b.mov_imm64(12, (uint64_t)(uintptr_t)&kVmxIota[0]);
+            b.ldr_q(3, 12, 0);
+            if (lvrx) b.add_imm(false, 10, 10, 0xF0u); /* sh - 16 mod 256 */
+            b.neon_dup(4, 10, 0);
+            b.neon_add(3, 3, 4, 0);
+            b.neon_tbl2(0, 1, 3);
+            b.add_imm(true, 11, 19, (uint16_t)vr_off(in.rd));
+            b.str_q(0, 11, 0);
+            const size_t skip_slow = b.b_placeholder();
+            const size_t slow_pos = b.pos();
+            b.patch_tbz(skip_page, slow_pos);
+            emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+            b.patch_b(skip_slow, b.pos());
+            return true;
+        }
+        if (vm_base && fast_store_ok() && (xo == 647 || xo == 903 || xo == 679 || xo == 935)) {
+            const bool stvrx = (xo == 679 || xo == 935);
+            emit_ea(b, in, true);
+            b.mov_imm32(12, 15u);
+            b.and_reg(false, 10, 9, 12);
+            const size_t sh_nonzero = b.cbz_placeholder(false, 10, true);
+            if (!stvrx) {
+                StoreGuard g;
+                emit_store_guard_head(b, g);
+                b.add_imm(true, 12, 19, (uint16_t)vr_off(in.rd));
+                b.ldr_q(0, 12, 0);
+                b.add_reg(true, 11, 21, 9);
+                b.str_q(0, 11, 0);
+                const size_t slow_pos = emit_store_guard_tail(b, g);
+                b.patch_cbz(sh_nonzero, slow_pos);
+                emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+                emit_store_guard_end(b, g, slow_pos);
+            } else {
+                const size_t skip_slow = b.b_placeholder();
+                const size_t slow_pos = b.pos();
+                b.patch_cbz(sh_nonzero, slow_pos);
+                emit_slow_call(b, in, (void*)&dcps3_jit_vmx_slow);
+                b.patch_b(skip_slow, b.pos());
+            }
             return true;
         }
     }

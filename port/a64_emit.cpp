@@ -534,6 +534,9 @@ void A64Builder::neon_cmgt(int vd, int vn, int vm, int esize)
 void A64Builder::neon_cmhi(int vd, int vn, int vm, int esize)
 { assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 1, esize, 6)); }
 
+void A64Builder::neon_fmla(int vd, int vn, int vm)
+{ emit(0x4E22CC00u | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd); }
+
 void A64Builder::neon_and(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 0, 0, 3)); }
 void A64Builder::neon_orr(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 0, 2, 3)); }
 void A64Builder::neon_eor(int vd, int vn, int vm) { emit(neon3(vd, vn, vm, 1, 0, 3)); }

@@ -8,9 +8,7 @@
 #include "spu_interp.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
-#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,50 +57,6 @@ static inline SpuV2 V(u128 v)
     return r;
 }
 
-static std::atomic<uint64_t> g_spu_hist[SPU_OP_COUNT];
-static std::atomic<uint64_t> g_spu_htime_ns[SPU_OP_COUNT];
-static std::atomic<uint64_t> g_spu_htime_n[SPU_OP_COUNT];
-static int spu_htime_enabled()
-{
-    static int on = -1;
-    if (on < 0) {
-        const char* e = getenv("SPU_FPTIME");
-        on = e && *e && strcmp(e, "0") != 0;
-    }
-    return on;
-}
-static inline uint64_t spu_now_ns()
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-static inline int spu_htime_sample()
-{
-    if (!spu_htime_enabled()) return 0;
-    static thread_local uint32_t ctr;
-    return ((ctr++ & 63u) == 0);
-}
-static inline uint64_t spu_htime_start(int sample)
-{
-    return sample ? spu_now_ns() : 0;
-}
-static inline void spu_htime_end(spu_op op, int sample, uint64_t t0)
-{
-    if (!sample) return;
-    const uint64_t dt = spu_now_ns() - t0;
-    g_spu_htime_ns[op].fetch_add(dt, std::memory_order_relaxed);
-    g_spu_htime_n[op].fetch_add(1, std::memory_order_relaxed);
-}
-static int spu_hist_enabled()
-{
-    static int on = -1;
-    if (on < 0) {
-        const char* e = getenv("SPU_OPHIST");
-        on = e && *e && strcmp(e, "0") != 0;
-    }
-    return on;
-}
 static int spu_chhist_enabled()
 {
     static int on = -1;
@@ -111,42 +65,6 @@ static int spu_chhist_enabled()
         on = e && atoi(e) > 0;
     }
     return on;
-}
-static inline void spu_hist_inc(spu_op op)
-{
-    if (spu_hist_enabled()) g_spu_hist[op].fetch_add(1, std::memory_order_relaxed);
-}
-static void spu_hist_poll()
-{
-    if (!spu_hist_enabled() && !spu_htime_enabled()) return;
-    using namespace std::chrono;
-    const int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-    static std::atomic<int64_t> next{0};
-    int64_t n = next.load(std::memory_order_relaxed);
-    if (n == 0) {
-        next.store(now + 5000000000LL, std::memory_order_relaxed);
-        return;
-    }
-    if (now < n) return;
-    if (!next.compare_exchange_strong(n, now + 5000000000LL, std::memory_order_relaxed))
-        return;
-    if (spu_hist_enabled()) {
-        fprintf(stderr, "[spu-ophist]");
-        for (int i = 0; i < SPU_OP_COUNT; ++i) {
-            const uint64_t v = g_spu_hist[i].exchange(0, std::memory_order_relaxed);
-            if (v) fprintf(stderr, " %s=%llu", spu_op_name[i], (unsigned long long)v);
-        }
-        fprintf(stderr, "\n");
-    }
-    if (spu_htime_enabled()) {
-        fprintf(stderr, "[spu-htime]");
-        for (int i = 0; i < SPU_OP_COUNT; ++i) {
-            const uint64_t ns = g_spu_htime_ns[i].exchange(0, std::memory_order_relaxed);
-            const uint64_t n = g_spu_htime_n[i].exchange(0, std::memory_order_relaxed);
-            if (n) fprintf(stderr, " %s=%llu/%llu", spu_op_name[i], (unsigned long long)(ns / n), (unsigned long long)n);
-        }
-        fprintf(stderr, "\n");
-    }
 }
 
 /* ---- helper wrappers ---------------------------------------------------
@@ -177,10 +95,7 @@ static void spu_hist_poll()
 
 #define DEF_BIN(name, helper) \
     static SpuV2 jit_bin_##name(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d) { \
-        spu_hist_inc(SPU_##name); \
-        const int _s = spu_htime_sample(); const uint64_t _t = spu_htime_start(_s); \
-        (void)k; (void)d; SpuV2 _r = V(spu_##helper(c->gpr[a], c->gpr[b])); \
-        spu_htime_end(SPU_##name, _s, _t); return _r; }
+        (void)k; (void)d; return V(spu_##helper(c->gpr[a], c->gpr[b])); }
 JIT_BIN_LIST(DEF_BIN)
 #undef DEF_BIN
 
@@ -193,10 +108,7 @@ JIT_BIN_LIST(DEF_BIN)
 
 #define DEF_UN(name, helper) \
     static SpuV2 jit_un_##name(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d) { \
-        spu_hist_inc(SPU_##name); \
-        const int _s = spu_htime_sample(); const uint64_t _t = spu_htime_start(_s); \
-        (void)b; (void)k; (void)d; SpuV2 _r = V(spu_##helper(c->gpr[a])); \
-        spu_htime_end(SPU_##name, _s, _t); return _r; }
+        (void)b; (void)k; (void)d; return V(spu_##helper(c->gpr[a])); }
 JIT_UN_LIST(DEF_UN)
 #undef DEF_UN
 
@@ -217,10 +129,7 @@ JIT_UN_LIST(DEF_UN)
 
 #define DEF_IMM(name, helper) \
     static SpuV2 jit_imm_##name(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d) { \
-        spu_hist_inc(SPU_##name); \
-        const int _s = spu_htime_sample(); const uint64_t _t = spu_htime_start(_s); \
-        (void)k; (void)d; SpuV2 _r = V(spu_##helper(c->gpr[a], (int32_t)b)); \
-        spu_htime_end(SPU_##name, _s, _t); return _r; }
+        (void)k; (void)d; return V(spu_##helper(c->gpr[a], (int32_t)b)); }
 JIT_IMM_LIST(DEF_IMM)
 #undef DEF_IMM
 
@@ -230,10 +139,7 @@ JIT_IMM_LIST(DEF_IMM)
 
 #define DEF_TRI(name, helper) \
     static SpuV2 jit_tri_##name(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d) { \
-        spu_hist_inc(SPU_##name); \
-        const int _s = spu_htime_sample(); const uint64_t _t = spu_htime_start(_s); \
-        (void)d; SpuV2 _r = V(spu_##helper(c->gpr[a], c->gpr[b], c->gpr[k])); \
-        spu_htime_end(SPU_##name, _s, _t); return _r; }
+        (void)d; return V(spu_##helper(c->gpr[a], c->gpr[b], c->gpr[k])); }
 JIT_TRI_LIST(DEF_TRI)
 #undef DEF_TRI
 
@@ -244,48 +150,44 @@ JIT_TRI_LIST(DEF_TRI)
 
 #define DEF_ACC(name, helper) \
     static SpuV2 jit_acc_##name(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d) { \
-        spu_hist_inc(SPU_##name); \
-        const int _s = spu_htime_sample(); const uint64_t _t = spu_htime_start(_s); \
-        (void)d; SpuV2 _r = V(spu_##helper(c->gpr[a], c->gpr[b], c->gpr[k])); \
-        spu_htime_end(SPU_##name, _s, _t); return _r; }
+        (void)d; return V(spu_##helper(c->gpr[a], c->gpr[b], c->gpr[k])); }
 JIT_ACC_LIST(DEF_ACC)
 #undef DEF_ACC
 
 /* Immediate-only and accumulator-immediate operations. */
 static SpuV2 jit_imm_only_il(spu_context*, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_il); (void)b; (void)k; (void)d; return V(spu_il((int32_t)a)); }
+{ (void)b; (void)k; (void)d; return V(spu_il((int32_t)a)); }
 static SpuV2 jit_imm_only_ilh(spu_context*, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_ilh); (void)b; (void)k; (void)d; return V(spu_ilh((uint16_t)a)); }
+{ (void)b; (void)k; (void)d; return V(spu_ilh((uint16_t)a)); }
 static SpuV2 jit_imm_only_ilhu(spu_context*, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_ilhu); (void)b; (void)k; (void)d; return V(spu_ilhu((uint16_t)a)); }
+{ (void)b; (void)k; (void)d; return V(spu_ilhu((uint16_t)a)); }
 static SpuV2 jit_imm_only_ila(spu_context*, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_ila); (void)b; (void)k; (void)d; return V(spu_ila(a)); }
+{ (void)b; (void)k; (void)d; return V(spu_ila(a)); }
 static SpuV2 jit_imm_only_fsmbi(spu_context*, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_fsmbi); (void)b; (void)k; (void)d; return V(spu_fsmbi((int32_t)a)); }
+{ (void)b; (void)k; (void)d; return V(spu_fsmbi((int32_t)a)); }
 
 static SpuV2 jit_iohl(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_iohl); (void)k; (void)d; return V(spu_ori(c->gpr[a], (int32_t)(b & 0xFFFFu))); }
+{ (void)k; (void)d; return V(spu_ori(c->gpr[a], (int32_t)(b & 0xFFFFu))); }
 
 /* Local-store loads/stores. */
 static SpuV2 jit_lqd(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_lqd); (void)k; (void)d; return V(spu_ls_read128(c, c->gpr[a]._u32[0] + (uint32_t)b)); }
+{ (void)k; (void)d; return V(spu_ls_read128(c, c->gpr[a]._u32[0] + (uint32_t)b)); }
 static SpuV2 jit_lqx(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_lqx); (void)k; (void)d; return V(spu_ls_read128(c, c->gpr[a]._u32[0] + c->gpr[b]._u32[0])); }
+{ (void)k; (void)d; return V(spu_ls_read128(c, c->gpr[a]._u32[0] + c->gpr[b]._u32[0])); }
 static SpuV2 jit_labs(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_lqa); (void)b; (void)k; (void)d; return V(spu_ls_read128(c, a)); }
+{ (void)b; (void)k; (void)d; return V(spu_ls_read128(c, a)); }
 static SpuV2 jit_stqd(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_stqd); (void)d; spu_ls_write128(c, c->gpr[b]._u32[0] + (uint32_t)k, c->gpr[a]); return SpuV2{0, 0}; }
+{ (void)d; spu_ls_write128(c, c->gpr[b]._u32[0] + (uint32_t)k, c->gpr[a]); return SpuV2{0, 0}; }
 static SpuV2 jit_stqx(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_stqx); (void)d; spu_ls_write128(c, c->gpr[b]._u32[0] + c->gpr[k]._u32[0], c->gpr[a]); return SpuV2{0, 0}; }
+{ (void)d; spu_ls_write128(c, c->gpr[b]._u32[0] + c->gpr[k]._u32[0], c->gpr[a]); return SpuV2{0, 0}; }
 static SpuV2 jit_stabs(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_stqa); (void)k; (void)d; spu_ls_write128(c, b, c->gpr[a]); return SpuV2{0, 0}; }
+{ (void)k; (void)d; spu_ls_write128(c, b, c->gpr[a]); return SpuV2{0, 0}; }
 
 /* Channels. MFC parameter writes only latch a context field; read the two
  * synchronous status channels directly when no diagnostic histogram needs the
  * full channel trace. */
 static SpuV2 jit_wrch(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
 {
-    spu_hist_inc(SPU_wrch);
     (void)k; (void)d;
     const u128 value = c->gpr[b];
     if (!spu_chhist_enabled()) {
@@ -305,15 +207,21 @@ static SpuV2 jit_wrch(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32
 }
 static SpuV2 jit_rdch(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
 {
-    spu_hist_inc(SPU_rdch);
     (void)b; (void)k; (void)d;
-    if (!spu_chhist_enabled() && !c->stop_request &&
-        (a == MFC_RdTagStat || a == MFC_RdAtomicStat))
-        return V(spu_make_preferred_u32(a == MFC_RdTagStat ? c->mfc_tag_status : c->atomic_stat));
+    if (!spu_chhist_enabled() && !c->stop_request) {
+        switch (a) {
+        case MFC_RdTagStat:    return V(spu_make_preferred_u32(c->mfc_tag_status));
+        case MFC_RdAtomicStat: return V(spu_make_preferred_u32(c->atomic_stat));
+        case MFC_RdTagMask:    return V(spu_make_preferred_u32(c->mfc_tag_mask));
+        case SPU_RdEventMask:  return V(spu_make_preferred_u32(c->event_mask));
+        case SPU_RdMachStat:   return V(spu_make_preferred_u32(c->int_enable & 1u));
+        default: break;
+        }
+    }
     return V(spu_rdch(c, a));
 }
 static SpuV2 jit_rchcnt(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
-{ spu_hist_inc(SPU_rchcnt); (void)b; (void)k; (void)d; return V(spu_pref_u32(spu_rchcnt(c, a))); }
+{ (void)b; (void)k; (void)d; return V(spu_pref_u32(spu_rchcnt(c, a))); }
 
 /* Conditional-halt comparisons: preferred word result in w0. */
 static SpuV2 jit_heq(spu_context* c, uint32_t a, uint32_t b, uint32_t k, uint32_t d)
@@ -702,6 +610,56 @@ static bool emit_inline_common(A64Builder& b, const Decoded& d)
         emit_vec_const(b, 1, (uint32_t)d.imm, esize);
         if (d.op == SPU_ai || d.op == SPU_ahi) b.neon_add(0, 0, 1, esize);
         else b.neon_sub(0, 1, 0, esize);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_addx: case SPU_sfx: {
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        emit_gpr_load(b, 2, d.rt);
+        emit_vec_const(b, 3, 1u, 2);
+        b.neon_and(2, 2, 3);
+        if (d.op == SPU_sfx) b.neon_mvn(0, 0);
+        b.neon_add(0, 0, 1, 2);
+        b.neon_add(0, 0, 2, 2);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_cg: case SPU_bg: {
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        if (d.op == SPU_cg) {
+            b.neon_add(1, 0, 1, 2);
+            b.neon_cmhi(2, 0, 1, 2);       /* a > a+b */
+        } else {
+            b.neon_cmhi(2, 1, 0, 2);       /* b > a */
+            b.neon_cmeq(3, 0, 1, 2);       /* b == a */
+            b.neon_orr(2, 2, 3);
+        }
+        emit_vec_const(b, 3, 1u, 2);
+        b.neon_and(0, 2, 3);
+        emit_gpr_store(b, 0, d.rt);
+        return true;
+    }
+    case SPU_cgx: case SPU_bgx: {
+        emit_gpr_load(b, 0, d.ra);
+        emit_gpr_load(b, 1, d.rb);
+        emit_gpr_load(b, 2, d.rt);
+        emit_vec_const(b, 3, 1u, 2);
+        b.neon_and(2, 2, 3);
+        if (d.op == SPU_cgx) {
+            b.neon_add(4, 0, 1, 2);        /* s = a + b */
+            b.neon_cmhi(5, 0, 4, 2);      /* a > s */
+        } else {
+            b.neon_mvn(4, 0);
+            b.neon_add(4, 1, 4, 2);        /* s = b + ~a */
+            b.neon_cmhi(5, 1, 4, 2);      /* b > s */
+        }
+        b.neon_add(6, 4, 2, 2);
+        b.neon_cmhi(7, 4, 6, 2);
+        b.neon_orr(5, 5, 7);
+        emit_vec_const(b, 6, 1u, 2);
+        b.neon_and(0, 5, 6);
         emit_gpr_store(b, 0, d.rt);
         return true;
     }
@@ -1483,7 +1441,6 @@ static uint32_t (*get_block_fn(SpuImage& img, uint32_t pc))(spu_context*)
 int spu_jit_run_ctx(spu_context* ctx)
 {
     ensure_op_tables();
-    spu_hist_poll();
     if (!dcps3_spu_jit_supported() || !dcps3_spu_jit_enabled()) return 0;
     if (!ctx || !ctx->jit_size || !dcps3_jit_code_available()) return 0;
     SpuImage* img = get_image(ctx);
