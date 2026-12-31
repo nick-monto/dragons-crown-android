@@ -429,14 +429,12 @@ static void emit_vec_const(A64Builder& b, int vd, uint32_t v, int esize)
 
 static void emit_gpr_load(A64Builder& b, int vd, uint32_t reg)
 {
-    b.add_imm(true, 9, 20, (uint16_t)(reg * 16u));
-    b.ldr_q(vd, 9, 0);
+    b.ldr_q(vd, 20, reg * 16u);
 }
 
 static void emit_gpr_store(A64Builder& b, int vd, uint32_t reg)
 {
-    b.add_imm(true, 9, 20, (uint16_t)(reg * 16u));
-    b.str_q(vd, 9, 0);
+    b.str_q(vd, 20, reg * 16u);
 }
 
 static void emit_add_imm_words(A64Builder& b, int rd, int rn, int32_t imm)
