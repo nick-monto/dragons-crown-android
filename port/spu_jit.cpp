@@ -37,8 +37,15 @@ namespace {
 alignas(16) static const uint8_t kSpuIota[16] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 };
+/* shufb special-byte lookup indexed by control bits 7:5. */
+alignas(16) static const uint8_t kShufbLut[16] = {
+    0, 0, 0, 0, 0, 0, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0, 0
+};
 /* cbd/chd/cwd/cdd patterns for positions 0..15, filled in init_op_tables(). */
 alignas(16) static uint8_t s_ctl_tables[4][16][16];
+/* TBL index vectors for quadword byte rotate (16 shifts) and shift (32 shifts). */
+alignas(16) static uint8_t s_rotq_idx[16][16];
+alignas(16) static uint8_t s_shlq_idx[32][16];
 /* fsmbi byte masks for one 8-bit immediate half, in our host byte order. */
 alignas(8) static uint64_t s_fsmbi8[256];
 
@@ -74,6 +81,11 @@ struct SpuChainTable {
     uint32_t base_ls;
     uint32_t size;
     std::atomic<uintptr_t>* fns;
+    const uint8_t* ctl[4];
+    const uint8_t* rotq_idx;
+    const uint8_t* shlq_idx;
+    alignas(16) uint8_t iota[16];
+    alignas(16) uint8_t shufb_lut[16];
 };
 
 using SpuJitFn = uint32_t (*)(spu_context*, const SpuChainTable*);
@@ -332,6 +344,14 @@ static void init_op_tables()
         memcpy(&s_ctl_tables[2][pos][0], &v2, 16);
         memcpy(&s_ctl_tables[3][pos][0], &v3, 16);
     }
+    for (int sh = 0; sh < 16; ++sh) {
+        for (int j = 0; j < 16; ++j)
+            s_rotq_idx[sh][j] = (uint8_t)((((j ^ 3) + sh) & 0x0F) ^ 3);
+    }
+    for (int sh = 0; sh < 32; ++sh) {
+        for (int j = 0; j < 16; ++j)
+            s_shlq_idx[sh][j] = (uint8_t)(((j ^ 3) + sh) ^ 3);
+    }
     for (unsigned v = 0; v < 256; ++v) {
         uint64_t r = 0;
         for (int i = 0; i < 8; ++i) {
@@ -515,8 +535,7 @@ static void emit_shift_zero(A64Builder& b, uint32_t rt, bool half)
 
 static void emit_spu_iota(A64Builder& b, int vd)
 {
-    b.mov_imm64(9, (uint64_t)(uintptr_t)kSpuIota);
-    b.ldr_q(vd, 9, 0);
+    b.ldr_q(vd, 25, (uint32_t)offsetof(SpuChainTable, iota));
 }
 
 /* Byte permute from SPU-order indices in `idx`, matching spu__perm. */
@@ -532,25 +551,23 @@ static void emit_spu_qbyte_shift(A64Builder& b, const Decoded& d, bool rot,
                                  bool bi, bool immediate)
 {
     emit_gpr_load(b, 0, d.ra);
-    emit_spu_iota(b, 1);
+    const uint32_t table_off = rot ? (uint32_t)offsetof(SpuChainTable, rotq_idx)
+                                   : (uint32_t)offsetof(SpuChainTable, shlq_idx);
     if (immediate) {
-        const uint32_t sh = (uint32_t)d.imm & 0x1Fu;
-        if (sh) {
-            emit_vec_const(b, 2, sh, 0);
-            b.neon_add(1, 1, 2, 0);
-        }
+        uint32_t sh = (uint32_t)d.imm & 0x1Fu;
+        if (rot) sh &= 0x0Fu;
+        b.ldr_uoff(true, 10, 25, table_off);
+        b.ldr_q(1, 10, sh * 16u);
     } else {
         b.ldr_uoff(false, 9, 20, d.rb * 16u);
         if (bi) b.lsr_imm(false, 9, 9, 3);
-        b.and_imm32(9, 9, 0x1Fu);
-        b.neon_dup(2, 9, 0);
-        b.neon_add(1, 1, 2, 0);
+        b.and_imm32(9, 9, rot ? 0x0Fu : 0x1Fu);
+        b.ldr_uoff(true, 10, 25, table_off);
+        b.lsl_imm(true, 9, 9, 4);
+        b.add_reg(true, 10, 10, 9);
+        b.ldr_q(1, 10, 0);
     }
-    if (rot) {
-        emit_vec_const(b, 3, 0x0Fu, 0);
-        b.neon_and(1, 1, 3);
-    }
-    emit_spu_perm(b, 0, 1, 0);
+    b.neon_tbl1(0, 0, 1);
     emit_gpr_store(b, 0, d.rt);
 }
 
@@ -559,7 +576,7 @@ static void emit_ctl_lookup(A64Builder& b, int kind, uint32_t rdst)
     b.mov_imm32(10, 0x0Fu);
     b.and_reg(false, 9, 9, 10);
     b.lsl_imm(true, 9, 9, 4);
-    b.mov_imm64(10, (uint64_t)(uintptr_t)&s_ctl_tables[kind][0][0]);
+    b.ldr_uoff(true, 10, 25, (uint32_t)offsetof(SpuChainTable, ctl) + (uint32_t)kind * 8u);
     b.add_reg(true, 9, 10, 9);
     b.ldr_q(0, 9, 0);
     emit_gpr_store(b, 0, rdst);
@@ -827,30 +844,19 @@ static bool emit_inline_common(A64Builder& b, const Decoded& d)
         emit_gpr_load(b, 0, d.ra);
         emit_gpr_load(b, 1, d.rb);
         emit_gpr_load(b, 2, d.rt);      /* RRR third source */
-        b.neon_rev32(0, 0);
-        b.neon_rev32(1, 1);
-        b.neon_rev32(2, 2);
+        /* Host byte j stores SPU byte j^3 and SPU byte s lives at host s^3, so
+         * the host-order TBL index is (c & 0x1f) ^ 3. */
         emit_vec_const(b, 3, 0x1Fu, 0);
         b.neon_and(4, 2, 3);
-        b.neon_tbl2(4, 0, 4);           /* r = tbl({a,b}, c & 0x1f) */
-        emit_vec_const(b, 5, 0x80u, 0);
-        b.neon_and(6, 2, 5);
-        b.neon_cmeq(5, 6, 5, 0);        /* m80 */
-        emit_vec_const(b, 6, 0xC0u, 0);
-        b.neon_and(7, 2, 6);
-        b.neon_cmeq(6, 7, 6, 0);        /* mC0 */
-        emit_vec_const(b, 7, 0xE0u, 0);
-        b.neon_and(1, 2, 7);
-        b.neon_cmeq(7, 1, 7, 0);        /* mE0 */
-        emit_vec_const(b, 1, 0x80u, 0);
-        b.neon_and(1, 1, 7);            /* mE0 & 0x80 */
-        b.neon_bic(6, 6, 7);            /* mC0 & ~mE0 */
-        b.neon_orr(6, 1, 6);            /* special */
-        b.neon_bic(1, 4, 5);            /* r & ~m80 */
-        b.neon_and(5, 5, 6);            /* m80 & special */
-        b.neon_orr(4, 1, 5);
-        b.neon_rev32(4, 4);
-        emit_gpr_store(b, 4, d.rc);
+        emit_vec_const(b, 3, 3u, 0);
+        b.neon_eor(4, 4, 3);
+        b.neon_tbl2(4, 0, 4);           /* r = tbl({a,b}, (c & 0x1f) ^ 3) */
+        b.ldr_q(3, 25, (uint32_t)offsetof(SpuChainTable, shufb_lut));
+        b.neon_ushr(5, 2, 5);           /* control bits 7:5 */
+        b.neon_tbl1(6, 3, 5);           /* special byte */
+        b.neon_sshr(5, 2, 7);           /* 0xFF for control bit 7 */
+        b.neon_bsl(5, 6, 4);            /* special where bit 7 set, else r */
+        emit_gpr_store(b, 5, d.rc);
         return true;
     }
 
@@ -1505,6 +1511,12 @@ static SpuImage* get_image(spu_context* ctx)
     img->chain.base_ls = img->base_ls;
     img->chain.size = img->size;
     img->chain.fns = img->chain_fns.get();
+    for (int i = 0; i < 4; i++)
+        img->chain.ctl[i] = &s_ctl_tables[i][0][0];
+    img->chain.rotq_idx = &s_rotq_idx[0][0];
+    img->chain.shlq_idx = &s_shlq_idx[0][0];
+    memcpy(img->chain.iota, kSpuIota, sizeof(img->chain.iota));
+    memcpy(img->chain.shufb_lut, kShufbLut, sizeof(img->chain.shufb_lut));
     SpuImage* raw = img.get();
     g_images.emplace(key, std::move(img));
     static std::atomic<unsigned> s_img_logs{0};

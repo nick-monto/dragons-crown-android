@@ -132,6 +132,9 @@ struct A64Builder {
     void neon_mvn(int vd, int vn);
     void neon_ushl(int vd, int vn, int vm, int esize);
     void neon_sshl(int vd, int vn, int vm, int esize);
+    void neon_ushr(int vd, int vn, unsigned shift);
+    void neon_sshr(int vd, int vn, unsigned shift);
+    void neon_bsl(int vd, int vn, int vm);
     void neon_clz(int vd, int vn);
     void neon_tbl1(int vd, int vn, int vm);
     void neon_tbl2(int vd, int vn, int vt);

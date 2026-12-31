@@ -582,6 +582,23 @@ void A64Builder::neon_ushl(int vd, int vn, int vm, int esize)
 void A64Builder::neon_sshl(int vd, int vn, int vm, int esize)
 { assert(esize >= 0 && esize <= 2); emit(neon3(vd, vn, vm, 0, esize, 8)); }
 
+void A64Builder::neon_ushr(int vd, int vn, unsigned shift)
+{
+    assert(shift >= 1 && shift <= 8);
+    emit(0x6F000400u | ((16u - shift) << 16) | reg_field(vn) | rd_field(vd));
+}
+
+void A64Builder::neon_sshr(int vd, int vn, unsigned shift)
+{
+    assert(shift >= 1 && shift <= 8);
+    emit(0x4F000400u | ((16u - shift) << 16) | reg_field(vn) | rd_field(vd));
+}
+
+void A64Builder::neon_bsl(int vd, int vn, int vm)
+{
+    emit(0x6E601C00u | ((uint32_t)vm << 16) | reg_field(vn) | rd_field(vd));
+}
+
 void A64Builder::neon_clz(int vd, int vn)
 { emit(0x6EA04800u | ((uint32_t)vn << 5) | (uint32_t)vd); }
 
