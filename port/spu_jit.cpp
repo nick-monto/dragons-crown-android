@@ -68,6 +68,30 @@ static int spu_chhist_enabled()
     return on;
 }
 
+/* Immediate chain table for SPU blocks. The JIT holds the table pointer in
+ * callee-saved x25; chained block bodies share the caller's prologue frame. */
+struct SpuChainTable {
+    uint32_t base_ls;
+    uint32_t size;
+    std::atomic<uintptr_t>* fns;
+};
+
+using SpuJitFn = uint32_t (*)(spu_context*, const SpuChainTable*);
+
+static bool spu_chain_enabled()
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("DCP3_SPU_CHAIN");
+        if (e && *e && strcmp(e, "0") == 0) on = 0;
+        else {
+            const char* p = getenv("SPU_JOBPROF");
+            on = !(p && *p && strcmp(p, "0") != 0);
+        }
+    }
+    return on != 0;
+}
+
 /* ---- helper wrappers ---------------------------------------------------
  * Each wrapper has the same five-argument ABI used by the generated code:
  *   SpuV2 f(spu_context* ctx, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
@@ -1017,6 +1041,8 @@ static void emit_prologue(A64Builder& b)
     b.str_uoff(true, 23, 31, 32);
     b.str_uoff(true, 24, 31, 40);
     b.str_uoff(true, 21, 31, 48);
+    b.str_uoff(true, 25, 31, 56);
+    b.mov_reg(25, 1);                       /* x25 = SpuChainTable* */
     b.mov_imm32(24, kSpuLocalLoopBudget);   /* x24 = local-loop budget */
     b.mov_reg(19, 0);                       /* x19 = spu_context* */
     emit_add_const(b, 20, 19, kGprOff);     /* x20 = ctx->gpr */
@@ -1035,11 +1061,12 @@ static void emit_epilogue(A64Builder& b)
     b.ldr_uoff(true, 23, 31, 32);
     b.ldr_uoff(true, 24, 31, 40);
     b.ldr_uoff(true, 21, 31, 48);
+    b.ldr_uoff(true, 25, 31, 56);
     b.add_imm(true, 31, 31, 64);
     b.ret();
 }
 
-static void emit_exit_continue_imm(A64Builder& b, uint32_t next_pc)
+static void emit_exit_continue_nolink(A64Builder& b, uint32_t next_pc)
 {
     b.mov_imm32(9, next_pc);
     b.str_uoff(false, 9, 23, 0);
@@ -1047,11 +1074,64 @@ static void emit_exit_continue_imm(A64Builder& b, uint32_t next_pc)
     emit_epilogue(b);
 }
 
+static void emit_chain_lookup(A64Builder& b)
+{
+    b.mov_imm32(11, kStatusOff);
+    b.add_reg(true, 11, 19, 11);
+    b.ldr_uoff(false, 10, 11, 0);
+    b.movz(12, 1, 0, false);
+    b.and_reg(false, 10, 10, 12);
+    const size_t not_running = b.cbz_placeholder(false, 10, false);
+    b.mov_imm32(12, 1);
+    b.subs_reg(true, 24, 24, 12);
+    const size_t exhausted = b.cbz_placeholder(true, 24, false);
+    b.ldr_uoff(false, 10, 25, (uint32_t)offsetof(SpuChainTable, base_ls));
+    b.ldr_uoff(false, 11, 25, (uint32_t)offsetof(SpuChainTable, size));
+    b.sub_reg(false, 12, 9, 10);
+    b.subs_reg(false, 31, 12, 11);
+    b.cset(false, 13, 2);                   /* off >= size */
+    const size_t bad_range = b.cbz_placeholder(false, 13, true);
+    b.mov_imm32(14, 3);
+    b.and_reg(false, 14, 12, 14);
+    const size_t bad_align = b.cbz_placeholder(false, 14, true);
+    b.ldr_uoff(true, 11, 25, (uint32_t)offsetof(SpuChainTable, fns));
+    b.lsr_imm(false, 12, 12, 2);
+    b.lsl_imm(true, 12, 12, 3);
+    b.add_reg(true, 11, 11, 12);
+    b.ldar_x(11, 11);
+    const size_t missing = b.cbz_placeholder(true, 11, false);
+    b.br_reg(11);
+    const size_t fallback = b.pos();
+    b.patch_cbz(not_running, fallback);
+    b.patch_cbz(exhausted, fallback);
+    b.patch_cbz(bad_range, fallback);
+    b.patch_cbz(bad_align, fallback);
+    b.patch_cbz(missing, fallback);
+    b.mov_imm32(0, JIT_CONTINUE);
+    emit_epilogue(b);
+}
+
+static void emit_exit_continue_imm(A64Builder& b, uint32_t next_pc)
+{
+    b.mov_imm32(9, next_pc);
+    b.str_uoff(false, 9, 23, 0);
+    if (spu_chain_enabled()) emit_chain_lookup(b);
+    else {
+        b.mov_imm32(0, JIT_CONTINUE);
+        emit_epilogue(b);
+    }
+}
+
 static void emit_exit_continue_reg(A64Builder& b, int wreg)
 {
     b.str_uoff(false, wreg, 23, 0);
-    b.mov_imm32(0, JIT_CONTINUE);
-    emit_epilogue(b);
+    if (spu_chain_enabled()) {
+        if (wreg != 9) b.mov_wreg(9, wreg);
+        emit_chain_lookup(b);
+    } else {
+        b.mov_imm32(0, JIT_CONTINUE);
+        emit_epilogue(b);
+    }
 }
 
 static void emit_exit_stop(A64Builder& b, uint32_t pc, uint32_t stop_code, uint32_t status)
@@ -1099,7 +1179,7 @@ static void emit_local_loop_branch(A64Builder& b, uint32_t target, size_t target
     const size_t loop = b.b_placeholder();
     b.patch_cbz(exhausted, b.pos());
     b.patch_cbz(not_running, b.pos());
-    emit_exit_continue_imm(b, target);
+    emit_exit_continue_nolink(b, target);
     b.patch_b(loop, target_pos);
 }
 
@@ -1305,6 +1385,8 @@ struct SpuImage {
     uint32_t size = 0;
     std::vector<uint8_t> image;
     std::unique_ptr<SpuBlock[]> blocks;
+    std::unique_ptr<std::atomic<uintptr_t>[]> chain_fns;
+    SpuChainTable chain{};
     uint32_t nwords = 0;
     std::atomic<uint64_t> entries{0};
 };
@@ -1388,6 +1470,12 @@ static SpuImage* get_image(spu_context* ctx)
     img->nwords = (ctx->jit_size + 3u) / 4u;
     img->image.assign(ctx->ls + ctx->jit_base_ls, ctx->ls + ctx->jit_base_ls + ctx->jit_size);
     img->blocks = std::make_unique<SpuBlock[]>(img->nwords);
+    img->chain_fns = std::make_unique<std::atomic<uintptr_t>[]>(img->nwords);
+    for (uint32_t i = 0; i < img->nwords; i++)
+        img->chain_fns[i].store(0, std::memory_order_relaxed);
+    img->chain.base_ls = img->base_ls;
+    img->chain.size = img->size;
+    img->chain.fns = img->chain_fns.get();
     SpuImage* raw = img.get();
     g_images.emplace(key, std::move(img));
     static std::atomic<unsigned> s_img_logs{0};
@@ -1409,10 +1497,11 @@ static bool fetch_word(const SpuImage& img, uint32_t pc, uint32_t* out)
 }
 
 static bool compile_block(const SpuImage& img, uint32_t start_pc,
-                          uint32_t (*&fn_out)(spu_context*), uint16_t& count_out)
+                          SpuJitFn& fn_out, SpuJitFn& chain_out, uint16_t& count_out)
 {
     A64Builder b;
     emit_prologue(b);
+    const size_t chain_body_pos = b.pos();
     uint32_t pc = start_pc;
     uint32_t count = 0;
     bool ended = false;
@@ -1421,7 +1510,7 @@ static bool compile_block(const SpuImage& img, uint32_t start_pc,
         uint32_t raw = 0;
         if (!fetch_word(img, pc, &raw)) {
             if (!count) return false;
-            emit_exit_continue_imm(b, pc);
+            emit_exit_continue_nolink(b, pc);
             ended = true;
             break;
         }
@@ -1429,7 +1518,7 @@ static bool compile_block(const SpuImage& img, uint32_t start_pc,
         decode_insn(raw, pc, &d);
         if (!op_supported(d)) {
             if (!count) return false;
-            emit_exit_continue_imm(b, pc);
+            emit_exit_continue_nolink(b, pc);
             ended = true;
             break;
         }
@@ -1448,7 +1537,8 @@ static bool compile_block(const SpuImage& img, uint32_t start_pc,
     if (!dcps3_jit_code_claim(bytes, &rw, &rx)) return false;
     memcpy(rw, b.words.data(), bytes);
     dcps3_jit_code_commit(rx, bytes);
-    fn_out = (uint32_t (*)(spu_context*))rx;
+    fn_out = (SpuJitFn)rx;
+    chain_out = (SpuJitFn)((uint8_t*)rx + chain_body_pos * sizeof(uint32_t));
     count_out = (uint16_t)count;
     return true;
 }
@@ -1461,20 +1551,23 @@ static SpuBlock* lookup_block(SpuImage& img, uint32_t pc)
     return &img.blocks[off >> 2];
 }
 
-static uint32_t (*get_block_fn(SpuImage& img, uint32_t pc))(spu_context*)
+static SpuJitFn get_block_fn(SpuImage& img, uint32_t pc)
 {
     SpuBlock* blk = lookup_block(img, pc);
     if (!blk) return nullptr;
-    uint8_t st = blk->state.load(std::memory_order_acquire);
-    if (st == 1) return (uint32_t (*)(spu_context*))blk->fn.load(std::memory_order_relaxed);
-    if (st == 2) return nullptr;
+    const uint8_t st0 = blk->state.load(std::memory_order_acquire);
+    if (st0 == 1) return (SpuJitFn)blk->fn.load(std::memory_order_relaxed);
+    if (st0 == 2) return nullptr;
     std::lock_guard<std::mutex> lock(g_cache_lock);
-    st = blk->state.load(std::memory_order_relaxed);
-    if (st == 1) return (uint32_t (*)(spu_context*))blk->fn.load(std::memory_order_relaxed);
+    const uint8_t st = blk->state.load(std::memory_order_relaxed);
+    if (st == 1) return (SpuJitFn)blk->fn.load(std::memory_order_relaxed);
     if (st == 2) return nullptr;
-    uint32_t (*fn)(spu_context*) = nullptr;
+    SpuJitFn fn = nullptr;
+    SpuJitFn chain = nullptr;
     uint16_t count = 0;
-    if (compile_block(img, pc, fn, count)) {
+    if (compile_block(img, pc, fn, chain, count)) {
+        const uint32_t idx = (pc - img.base_ls) >> 2;
+        img.chain.fns[idx].store((uintptr_t)chain, std::memory_order_release);
         blk->count.store(count, std::memory_order_relaxed);
         blk->fn.store((uintptr_t)fn, std::memory_order_relaxed);
         blk->state.store(1, std::memory_order_release);
@@ -1497,7 +1590,7 @@ int spu_jit_run_ctx(spu_context* ctx)
         if (!(ctx->status & SPU_STATUS_RUNNING)) return 1;
         if (spu_interp_handle_job_return(ctx)) return 1;
         const uint32_t pc = ctx->pc & 0x3FFFCu;
-        uint32_t (*fn)(spu_context*) = nullptr;
+        SpuJitFn fn = nullptr;
         if (pc >= img->base_ls && pc - img->base_ls + 4u <= img->size)
             fn = get_block_fn(*img, pc);
         if (!fn) {
@@ -1506,7 +1599,7 @@ int spu_jit_run_ctx(spu_context* ctx)
         }
         const bool bp = spu_blockprof_interval_s() > 0;
         if (bp) img->entries.fetch_add(1, std::memory_order_relaxed);
-        const uint32_t r = fn(ctx);
+        const uint32_t r = fn(ctx, &img->chain);
         if (bp) spu_blockprof_poll();
         if (r == JIT_STOPPED) {
             if (spu_interp_service_pending_event(ctx)) continue;
