@@ -57,7 +57,7 @@ common=(-G Ninja -DCMAKE_BUILD_TYPE=Release
 build() {   # name source-dir cmake-args...
     local name=$1 src=$2; shift 2
     echo "== $name"
-    cmake -S "$src" -B "$SRC/build-android-$name" "${common[@]}" "$@" > "$SRC/build-android-$name.log"
+    cmake -Wno-deprecated -S "$src" -B "$SRC/build-android-$name" "${common[@]}" "$@" > "$SRC/build-android-$name.log"
     cmake --build "$SRC/build-android-$name" >> "$SRC/build-android-$name.log"
     cmake --install "$SRC/build-android-$name" >> "$SRC/build-android-$name.log"
 }

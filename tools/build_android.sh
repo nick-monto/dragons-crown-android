@@ -17,7 +17,7 @@ if [ "${1:-}" = "--package-only" ]; then
     shift
 else
     [ -d build/ps3recomp ] || ./tools/setup_toolkit.sh
-    cmake -S android -B "$ABUILD" -G Ninja \
+    cmake -Wno-deprecated -S android -B "$ABUILD" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared \
         -DCMAKE_BUILD_TYPE=Release \
