@@ -829,6 +829,29 @@ static void emit_chain_lookup(A64Builder& b)
     emit_epilogue(b);
 }
 
+/* Immediate exits know their target PC at compile time, so the chain-table
+ * slot is known too; only the dynamic LR/CTR exit needs runtime hashing. */
+static void emit_chain_lookup_imm(A64Builder& b, uint32_t pc)
+{
+    const uint32_t slot = ppu_jit_chain_slot(pc);
+    b.mov_imm32(11, slot * 8u);
+    b.add_reg(true, 11, 24, 11);
+    b.ldar_x(11, 11);
+    const size_t miss_null = b.cbz_placeholder(true, 11, false);
+    b.ldr_uoff(false, 10, 11, 8);
+    b.eor_reg(false, 10, 10, 9);
+    const size_t miss_pc = b.cbz_placeholder(false, 10, true);
+    b.ldr_uoff(true, 12, 11, 0);
+    const size_t miss_fn = b.cbz_placeholder(true, 12, false);
+    b.br_reg(12);
+    const size_t fallback = b.pos();
+    b.patch_cbz(miss_null, fallback);
+    b.patch_cbz(miss_pc, fallback);
+    b.patch_cbz(miss_fn, fallback);
+    b.mov_imm32(0, PPU_JIT_CONTINUE);
+    emit_epilogue(b);
+}
+
 static void emit_return_imm(A64Builder& b, uint32_t status, uint32_t next_pc)
 {
     b.mov_imm32(9, next_pc);
@@ -842,8 +865,10 @@ void emit_exit_imm(A64Builder& b, uint32_t status, uint32_t next_pc)
     if (status == PPU_JIT_CONTINUE) {
         b.mov_imm32(9, next_pc);
         b.str_uoff(true, 9, 19, kCiaOff);
-        if (jit_chain_enabled()) emit_chain_lookup(b);
-        else { b.mov_imm32(0, PPU_JIT_CONTINUE); emit_epilogue(b); }
+        if (jit_chain_enabled()) {
+            if (next_pc) emit_chain_lookup_imm(b, next_pc);
+            else emit_chain_lookup(b);
+        } else { b.mov_imm32(0, PPU_JIT_CONTINUE); emit_epilogue(b); }
         return;
     }
     emit_return_imm(b, status, next_pc);

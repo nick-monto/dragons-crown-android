@@ -8,6 +8,7 @@
 #include "spu_interp.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -1305,6 +1306,7 @@ struct SpuImage {
     std::vector<uint8_t> image;
     std::unique_ptr<SpuBlock[]> blocks;
     uint32_t nwords = 0;
+    std::atomic<uint64_t> entries{0};
 };
 
 struct ImageKey {
@@ -1324,6 +1326,51 @@ static std::mutex g_cache_lock;
 static std::unordered_map<ImageKey, std::unique_ptr<SpuImage>, ImageKeyHash> g_images;
 static constexpr size_t kMaxImages = 32;
 static constexpr uint32_t kMaxBlockInsns = 64;
+
+static int spu_blockprof_interval_s()
+{
+    static int sec = -1;
+    if (sec < 0) {
+        const char* e = getenv("SPU_JOBPROF");
+        sec = e ? atoi(e) : 0;
+        if (sec < 0) sec = 0;
+    }
+    return sec;
+}
+
+static void spu_blockprof_poll()
+{
+    const int sec = spu_blockprof_interval_s();
+    if (!sec) return;
+    static thread_local uint32_t tick;
+    if ((++tick & 255u) != 0) return;
+    using namespace std::chrono;
+    const int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    static std::atomic<int64_t> next_ns{0};
+    int64_t next = next_ns.load(std::memory_order_relaxed);
+    if (next == 0) {
+        next_ns.compare_exchange_strong(next, now + (int64_t)sec * 1000000000LL,
+                                        std::memory_order_relaxed);
+        return;
+    }
+    if (now < next) return;
+    if (!next_ns.compare_exchange_strong(next, now + (int64_t)sec * 1000000000LL,
+                                         std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lock(g_cache_lock);
+    uint64_t total = 0;
+    for (auto& kv : g_images) {
+        const uint64_t n = kv.second->entries.exchange(0, std::memory_order_relaxed);
+        if (!n) continue;
+        total += n;
+        fprintf(stderr, "[spu-blockprof] fp=0x%016llX size=%u n=%llu\n",
+                (unsigned long long)kv.first.fp, kv.second->size, (unsigned long long)n);
+    }
+    if (total)
+        fprintf(stderr, "[spu-blockprof] %.1fs total=%llu\n", (double)sec,
+                (unsigned long long)total);
+    fflush(stderr);
+}
 
 static SpuImage* get_image(spu_context* ctx)
 {
@@ -1457,7 +1504,10 @@ int spu_jit_run_ctx(spu_context* ctx)
             if (spu_interp_step_once(ctx)) return 1;
             continue;
         }
+        const bool bp = spu_blockprof_interval_s() > 0;
+        if (bp) img->entries.fetch_add(1, std::memory_order_relaxed);
         const uint32_t r = fn(ctx);
+        if (bp) spu_blockprof_poll();
         if (r == JIT_STOPPED) {
             if (spu_interp_service_pending_event(ctx)) continue;
             return 1;

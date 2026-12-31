@@ -471,7 +471,7 @@ constexpr size_t kJitFastSlots = PPU_JIT_FAST_SLOTS;
 static const JitEntry* s_jit_fast[kJitFastSlots];
 static inline size_t jit_fast_slot(uint32_t pc)
 {
-    return (size_t)(((pc >> 2) * 2654435761u) >> (32 - 16));
+    return (size_t)ppu_jit_chain_slot(pc);
 }
 std::atomic<bool> s_jit_fetch_warned{false};
 uint32_t s_main_code = 0;

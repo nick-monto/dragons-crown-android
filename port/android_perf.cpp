@@ -177,6 +177,10 @@ cpu_set_t s_big_mask;
 unsigned long long s_big_mask_bits = 0;
 int s_big_count = 0;
 bool s_has_big_mask = false;
+cpu_set_t s_little_mask;
+unsigned long long s_little_mask_bits = 0;
+int s_little_count = 0;
+bool s_has_little_mask = false;
 
 void probe_big_cores()
 {
@@ -222,10 +226,37 @@ void probe_big_cores()
                 big, min_khz, max_khz);
         return;
     }
+    cpu_set_t little;
+    CPU_ZERO(&little);
+    unsigned long long little_bits = 0;
+    int little_count = 0;
+    for (int i = 0; i < 32; i++) {
+        if (khz[i] == min_khz) {
+            CPU_SET(i, &little);
+            little_bits |= 1ULL << i;
+            little_count++;
+        }
+    }
     s_big_mask = mask;
     s_big_mask_bits = bits;
     s_big_count = big;
     s_has_big_mask = true;
+    s_little_mask = little;
+    s_little_mask_bits = little_bits;
+    s_little_count = little_count;
+    s_has_little_mask = little_count > 0;
+}
+
+static bool role_needs_big_cores(const char* role)
+{
+    if (!role || !*role) return true;
+    static const char* const critical[] = {
+        "frame-clock", "guest-main", "spurs-job", "CRI Server", "CriThread",
+        "_fiberRuntime", "FiberFunc"
+    };
+    for (size_t i = 0; i < sizeof critical / sizeof critical[0]; i++)
+        if (strstr(role, critical[i])) return true;
+    return false;
 }
 
 void pin_current_thread(const char* role)
@@ -233,10 +264,15 @@ void pin_current_thread(const char* role)
     if (env_off("DCP3_CPU_AFFINITY")) return;
     std::call_once(s_probe_once, probe_big_cores);
     if (!s_has_big_mask) return;
+    const bool big = role_needs_big_cores(role);
+    const cpu_set_t* mask = (!big && s_has_little_mask) ? &s_little_mask : &s_big_mask;
+    const int count = (!big && s_has_little_mask) ? s_little_count : s_big_count;
+    const unsigned long long bits = (!big && s_has_little_mask) ? s_little_mask_bits : s_big_mask_bits;
     const int tid = (int)syscall(SYS_gettid);
-    if (sched_setaffinity(0, sizeof s_big_mask, &s_big_mask) == 0) {
-        fprintf(stderr, "[affinity] pinned %s (tid %d) to %d big/prime cores (mask 0x%llx)\n",
-                role ? role : "thread", tid, s_big_count, s_big_mask_bits);
+    if (sched_setaffinity(0, sizeof *mask, mask) == 0) {
+        fprintf(stderr, "[affinity] pinned %s (tid %d) to %d %scores (mask 0x%llx)\n",
+                role ? role : "thread", tid, count,
+                (!big && s_has_little_mask) ? "little " : "big/prime ", bits);
     }
 }
 

@@ -23,6 +23,11 @@ enum PpuJitStatus {
 
 #define PPU_JIT_FAST_SLOTS (1u << 16)
 
+static inline uint32_t ppu_jit_chain_slot(uint32_t pc)
+{
+    return (((pc >> 2) * 2654435761u) >> 16);
+}
+
 /* Immutable chaining entry published in g_ppu_jit_chain; JIT exits load it
  * with a single release-published pointer and tail-jump straight into the
  * target block body (skipping that block's prologue/frame). */
