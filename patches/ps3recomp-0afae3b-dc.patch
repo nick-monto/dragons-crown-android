@@ -2968,7 +2968,7 @@ index 0e27f19..d6616f7 100644
      { unsigned t = (unsigned)ctx->thread_id;
        if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index b270fce..22eec4e 100644
+index b270fce..93851e5 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -975,6 +975,24 @@ extern "C" void ppu_resv_register(ppu_context* c)
@@ -2996,6 +2996,21 @@ index b270fce..22eec4e 100644
  extern "C" void ppu_report_guest_lrs(void)
  {
      long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE);
+@@ -2599,6 +2617,14 @@ static ppu_fn ppu_lookup(uint32_t a)
+     return nullptr;
+ }
+ 
++/* Runtime PPU JIT uses this to distinguish registered host functions (such as
++ * cellGcmSetupContext's FIFO callback sentinel at 0x20002F00) from guest code
++ * before compiling a block at the target address. */
++extern "C" ppu_fn ppu_lookup_registered(uint32_t a)
++{
++    return ppu_lookup(a);
++}
++
+ /* The distance of a target the front does not hold, which is put there; 0 when
+  * there is no such function, or it is out of reach: the full path's business.
+  * Under the registration's lock: a function read here cannot be replaced (a
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
 index ae93139..7a89cfd 100644
 --- a/runtime/spu/spu_channels.c

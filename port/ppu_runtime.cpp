@@ -32,6 +32,7 @@ extern const unsigned char* g_spu_coh_bits;
 
 extern "C" {
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+void (*ppu_lookup_registered(uint32_t addr))(ppu_context*);
 int  ppu_opd_resolve(uint32_t opd, uint32_t* code, uint32_t* toc);
 void ps3_hle_call(uint32_t nid, ppu_context* ctx);
 void lv2_syscall(ppu_context* ctx);
@@ -594,9 +595,13 @@ bool mem_write(void*, uint32_t ea, const void* in, size_t n)
     }
 }
 
+static void ppu_interp_entry(ppu_context* c);
+
 /* Import stubs are guest code addresses. Intercept before fetching their
  * instructions: the real stub loads a libstub slot, while the lifted build
- * replaced it with ps3_hle_call(nid). */
+ * replaced it with ps3_hle_call(nid). Registered host functions (such as the
+ * GCM FIFO callback sentinel) also stand in for guest code and must dispatch
+ * before the interpreter fetches bytes there. */
 bool interp_special(void* user, PpuState* st, uint32_t* pc)
 {
     if (!s_imports.empty() && *pc >= s_import_lo && *pc <= s_import_hi) {
@@ -613,7 +618,23 @@ bool interp_special(void* user, PpuState* st, uint32_t* pc)
             return true;
         }
     }
+    void (*host_fn)(ppu_context*) = ppu_lookup_registered(*pc);
+    if (host_fn && host_fn != ppu_interp_entry) {
+        ppu_context* ctx = (ppu_context*)user;
+        const uint32_t ret = (uint32_t)st->lr;
+        state_to_ctx(st, ctx);
+        host_fn(ctx);
+        state_from_ctx(ctx, st);
+        st->lr = ret;
+        *pc = ret;
+        return true;
+    }
     return false;
+}
+
+static void ppu_interp_entry(ppu_context* c)
+{
+    dcps3_ppu_interp_shim(c);
 }
 
 void run_from_pc(ppu_context* ctx, uint32_t code)
@@ -657,6 +678,21 @@ void run_from_pc(ppu_context* ctx, uint32_t code)
                 block = fe->block;
                 failed = fe->failed;
             } else {
+                /* Registered host functions stand in for guest code at synthetic
+                 * addresses (for example cellGcmSetupContext's FIFO callback
+                 * sentinel); dispatch them instead of compiling the bytes there.
+                 * Only checked on cache misses so hot guest blocks pay nothing. */
+                void (*host_fn)(ppu_context*) = ppu_lookup_registered(pc);
+                if (host_fn && host_fn != ppu_interp_entry) {
+                    const uint32_t ret = (uint32_t)st.lr;
+                    state_to_ctx(&st, ctx);
+                    host_fn(ctx);
+                    state_from_ctx(ctx, &st);
+                    st.lr = ret;
+                    pc = ret;
+                    if (pc == return_lr) { state_to_ctx(&st, ctx); return; }
+                    continue;
+                }
                 const JitEntry* ep = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(s_jit_lock);
@@ -815,7 +851,7 @@ extern "C" int dcps3_ppu_interp_install(const char* eboot_path, uint32_t entry_o
         if (!f.start) continue;
         s_code_set.insert(f.start);
         if (f.end > f.start) s_prof_funcs.push_back({f.start, f.end});
-        ppu_register_function(f.start, [](ppu_context* c) { dcps3_ppu_interp_shim(c); });
+        ppu_register_function(f.start, ppu_interp_entry);
     }
     std::sort(s_prof_funcs.begin(), s_prof_funcs.end(),
               [](const PpuFuncRange& a, const PpuFuncRange& b) { return a.start < b.start; });
@@ -827,7 +863,7 @@ extern "C" int dcps3_ppu_interp_install(const char* eboot_path, uint32_t entry_o
     }
     if (s_main_code && !s_code_set.count(s_main_code)) {
         s_code_set.insert(s_main_code);
-        ppu_register_function(s_main_code, [](ppu_context* c) { dcps3_ppu_interp_shim(c); });
+        ppu_register_function(s_main_code, ppu_interp_entry);
     }
     for (const auto& imp : img.imports) {
         if (imp.stub && imp.nid) {
