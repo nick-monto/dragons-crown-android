@@ -6,7 +6,9 @@
  * layout as SAVE0.DAT (PS3 plaintext). The hero record is found by its twin
  * 8-byte name fields, class, level and uid at the published offsets; the
  * in-memory save buffer by its "DCSD" header and a matching character record.
- * Both locations are cached and revalidated before a scan is repeated.
+ * Both locations are cached and revalidated before a scan is repeated; a missing
+ * in-memory save is retried quickly at first, then only once a minute, so the
+ * deck thread does not scan all of guest RAM indefinitely.
  */
 #ifdef __ANDROID__
 #include <jni.h>
@@ -43,6 +45,10 @@ constexpr uint32_t kHeroLastStage = 0x21CAu;
 constexpr uint32_t kHeroSpan = 0x21D0u;
 constexpr uint64_t kRescanStartMs = 1000;
 constexpr uint64_t kRescanMaxMs = 5000;
+/* Normal play may not keep an in-memory save buffer at all; after a few quick
+ * misses, keep checking for one at a low background rate instead of every 5 s. */
+constexpr uint64_t kSaveSlowRescanMs = 60000;
+constexpr int kSaveFastScans = 5;
 
 constexpr int kOutWords = 11;
 constexpr int kOutFlags = 0;
@@ -67,8 +73,11 @@ int g_class = -1;
 int g_version = 0;
 uint32_t g_hero_ea = 0;
 uint32_t g_save_ea = 0;
-uint64_t g_last_scan_ms = 0;
-uint64_t g_rescan_ms = kRescanStartMs;
+uint64_t g_hero_scan_ms = 0;
+uint64_t g_hero_rescan_ms = kRescanStartMs;
+uint64_t g_save_scan_ms = 0;
+uint64_t g_save_rescan_ms = kRescanStartMs;
+int g_save_scans = 0;
 
 uint64_t now_ms()
 {
@@ -108,17 +117,36 @@ uint32_t find_hero(const uint8_t* vm)
     memcpy(&pattern, g_pattern, sizeof pattern);
     uint32_t first = 0;
     const uint32_t end = kScanEnd - kHeroName2 - 8;
-    for (uint32_t pos = kHeroName; pos <= end; pos += 4) {
+    /* Hero records are 4-byte aligned, so walking 8 bytes at a time checks
+     * both candidate alignments without a per-byte library call. */
+    for (uint32_t base = kHeroName; base <= end; base += 8) {
         uint64_t a, b;
-        memcpy(&a, vm + pos, 8);
-        if (a != pattern) continue;
-        memcpy(&b, vm + pos + 8, 8);
-        if (b != pattern) continue;
-        const uint32_t ea = pos - kHeroName;
-        if (!hero_at(vm, ea)) continue;
-        if (!first) first = ea;
-        if (g_save_ea && (ea < g_save_ea || ea >= g_save_ea + kSaveSize)) {
-            return ea;
+        memcpy(&a, vm + base, 8);
+        memcpy(&b, vm + base + 8, 8);
+        if (a == pattern && b == pattern) {
+            const uint32_t ea = base - kHeroName;
+            if (hero_at(vm, ea)) {
+                if (!first) first = ea;
+                if (g_save_ea && (ea < g_save_ea || ea >= g_save_ea + kSaveSize)) {
+                    return ea;
+                }
+            }
+        }
+        if (base + 4 <= end) {
+            const uint64_t ab = (a >> 32) | (b << 32);
+            if (ab == pattern) {
+                uint64_t c;
+                memcpy(&c, vm + base + 12, 8);
+                if (c == pattern) {
+                    const uint32_t ea = base + 4 - kHeroName;
+                    if (hero_at(vm, ea)) {
+                        if (!first) first = ea;
+                        if (g_save_ea && (ea < g_save_ea || ea >= g_save_ea + kSaveSize)) {
+                            return ea;
+                        }
+                    }
+                }
+            }
         }
     }
     return first;
@@ -147,12 +175,22 @@ bool save_at(const uint8_t* vm, uint32_t ea, uint32_t* gold)
 
 uint32_t find_save(const uint8_t* vm, uint32_t* gold)
 {
-    const uint32_t end = kScanEnd - kSaveSize;
-    for (uint32_t pos = 0; pos <= end + 4; pos += 4) {
-        if (memcmp(vm + pos, "DCSD", 4) != 0) continue;
-        if (pos < 4) continue;
-        const uint32_t ea = pos - 4;
-        if (save_at(vm, ea, gold)) return ea;
+    uint32_t magic = 0;
+    memcpy(&magic, "DCSD", 4);
+    const uint32_t last_pos = kScanEnd - kSaveSize + 4;
+    for (uint32_t base = 0; base <= last_pos; base += 8) {
+        uint64_t word = 0;
+        memcpy(&word, vm + base, 8);
+        const uint32_t lo = (uint32_t)word;
+        const uint32_t hi = (uint32_t)(word >> 32);
+        if (lo == magic && base >= 4) {
+            const uint32_t ea = base - 4;
+            if (save_at(vm, ea, gold)) return ea;
+        }
+        if (base + 4 <= last_pos && hi == magic) {
+            const uint32_t ea = base;
+            if (save_at(vm, ea, gold)) return ea;
+        }
     }
     return 0;
 }
@@ -166,8 +204,11 @@ void configure_impl(const char* name, uint32_t uid, int class_id, int version)
     g_version = version;
     g_hero_ea = 0;
     g_save_ea = 0;
-    g_last_scan_ms = 0;
-    g_rescan_ms = kRescanStartMs;
+    g_hero_scan_ms = 0;
+    g_hero_rescan_ms = kRescanStartMs;
+    g_save_scan_ms = 0;
+    g_save_rescan_ms = kRescanStartMs;
+    g_save_scans = 0;
     memset(g_pattern, 0, sizeof g_pattern);
     if (!name || !*name) return;
     const size_t len = strlen(name);
@@ -184,18 +225,31 @@ void snapshot_impl(int32_t out[kOutWords])
     uint32_t gold = 0;
     if (g_save_ea && !save_at(vm, g_save_ea, &gold)) g_save_ea = 0;
     if (g_hero_ea && !hero_at(vm, g_hero_ea)) g_hero_ea = 0;
-    if (!g_save_ea || !g_hero_ea) {
-        const uint64_t now = now_ms();
-        if (now - g_last_scan_ms >= g_rescan_ms) {
-            g_last_scan_ms = now;
-            if (!g_save_ea) g_save_ea = find_save(vm, &gold);
-            if (!g_hero_ea) g_hero_ea = find_hero(vm);
-            if (g_save_ea && g_hero_ea) {
-                g_rescan_ms = kRescanStartMs;
-            } else if (g_rescan_ms < kRescanMaxMs) {
-                g_rescan_ms *= 2;
-                if (g_rescan_ms > kRescanMaxMs) g_rescan_ms = kRescanMaxMs;
+    const uint64_t now = now_ms();
+    if (!g_hero_ea && now - g_hero_scan_ms >= g_hero_rescan_ms) {
+        g_hero_scan_ms = now;
+        g_hero_ea = find_hero(vm);
+        if (g_hero_ea) {
+            g_hero_rescan_ms = kRescanStartMs;
+        } else if (g_hero_rescan_ms < kRescanMaxMs) {
+            g_hero_rescan_ms *= 2;
+            if (g_hero_rescan_ms > kRescanMaxMs) g_hero_rescan_ms = kRescanMaxMs;
+        }
+    }
+    if (!g_save_ea && now - g_save_scan_ms >= g_save_rescan_ms) {
+        g_save_scan_ms = now;
+        g_save_scans++;
+        g_save_ea = find_save(vm, &gold);
+        if (g_save_ea) {
+            g_save_rescan_ms = kRescanStartMs;
+            g_save_scans = 0;
+        } else if (g_save_scans < kSaveFastScans) {
+            if (g_save_rescan_ms < kRescanMaxMs) {
+                g_save_rescan_ms *= 2;
+                if (g_save_rescan_ms > kRescanMaxMs) g_save_rescan_ms = kRescanMaxMs;
             }
+        } else {
+            g_save_rescan_ms = kSaveSlowRescanMs;
         }
     }
     if (g_save_ea) {

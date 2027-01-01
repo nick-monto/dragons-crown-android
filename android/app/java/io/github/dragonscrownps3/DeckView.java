@@ -87,7 +87,8 @@ class DeckView extends View {
             final File file = SaveStore.findLatest(appContext);
             final long modified = file == null ? 0 : file.lastModified();
             final long length = file == null ? 0 : file.length();
-            final boolean changed = file != lastFile || modified != lastModified || length != lastLength;
+            final boolean changed = (file == null ? lastFile != null : !file.equals(lastFile))
+                    || modified != lastModified || length != lastLength;
             if (changed) {
                 SaveData data = null;
                 if (file != null) {
