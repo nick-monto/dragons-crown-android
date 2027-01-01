@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(DragonCrownPs3
-    VERSION 0.1.0
+    VERSION 0.1.1
     LANGUAGES C CXX
     DESCRIPTION "Dragon's Crown (PS3 BLUS30767) runtime for Android/Linux with ps3recomp"
 )

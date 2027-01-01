@@ -16,7 +16,7 @@ A native Android (arm64-v8a) runtime/port of **Dragon's Crown** for PS3 (BLUS307
 - **Log export** — writes boot logs and recent process-exit/ANR traces to `Downloads/DragonCrownLogs/` for troubleshooting without adb.
 - **Save data and 3 save slots** — stored under the app's internal storage.
 
-## Status — 0.1.0
+## Status — 0.1.1
 
 Experimental release tested on the AYN Thor. Boot, menus, gameplay, audio, saves, and log export work through the runtime PPU/SPU path; performance is scene-dependent. Other arm64 Vulkan devices may work, but performance and driver behavior vary. Frame interpolation, custom driver imports, and the Android 13+ themed icon are experimental or device-dependent.
 
@@ -86,7 +86,7 @@ A Linux host development build is available with `tools/build_host.sh`.
 
 `.github/workflows/release.yml` builds and publishes signed releases from tags:
 
-- **Trigger:** push a `v*` tag (for example `v0.1.0`), or run the workflow manually with an existing release tag.
+- **Trigger:** push a `v*` tag (for example `v0.1.1`), or run the workflow manually with an existing release tag.
 - **Runner:** GitHub-hosted `ubuntu-24.04` runner. The workflow installs JDK 17 (Temurin), Android SDK platform 36, build tools 36.0.0, and NDK 27.3.13750724, then selects that NDK explicitly. It uses the protected GitHub Environment `release` to gate publishing.
 - **Runner requirements:** The workflow verifies the standard runner tools used by the build (`cmake`, `ninja`, `python3`, `git`, `zip`, `unzip`, and `gh`) before building.
 - **Dependency cache:** `deps/android-arm64` is cached by `actions/cache` using the `tools/build_android_deps.sh` hash, so later releases can skip rebuilding SDL3 and glslang/SPIRV-Tools.
@@ -97,8 +97,8 @@ On a tag push the workflow verifies that the tag matches `versionName` in `andro
 To start a release from the command line:
 
 ```bash
-git tag -a v0.1.0 -m "Dragon's Crown PS3 Android 0.1.0"
-git push origin v0.1.0
+git tag -a v0.1.1 -m "Dragon's Crown PS3 Android 0.1.1"
+git push origin v0.1.1
 ```
 
 ## Game Data and Legal Notes

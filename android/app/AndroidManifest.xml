@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.dragonscrownps3"
-    android:versionCode="3"
-    android:versionName="0.1.0"
+    android:versionCode="4"
+    android:versionName="0.1.1"
     android:installLocation="internalOnly">
     <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
